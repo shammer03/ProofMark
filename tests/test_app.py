@@ -220,6 +220,15 @@ class Marking(AppTest):
         self.assertEqual(win.brush_color, "#FFE600")
         self.assertEqual(pm.Mark.from_dict({"kind": pm.T_STAR, "pts": [[.5, .5]]}).color, "#FF3B30")
 
+    def test_old_star_ratings_move_to_the_new_scale(self) -> None:
+        old = {"#FF3B30": 5, "#39FF14": 5, "#E6E6EA": 3, "#FFE600": 4}
+        custom = {"#FF3B30": 1, "#39FF14": 5, "#E6E6EA": 3, "#FFE600": 4}
+        for saved, want in ((old, pm.DEFAULT_STAR_RATINGS), (custom, custom)):
+            cfg = self.d.win.cfg
+            cfg.data.setdefault("settings", {})["star_ratings"] = dict(saved)
+            cfg.save()
+            self.assertEqual(pm.ConfigStore().setting("star_ratings"), want)
+
 
 class Viewing(AppTest):
     def test_click_switches_60_and_95(self) -> None:

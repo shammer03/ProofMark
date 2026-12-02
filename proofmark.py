@@ -978,9 +978,10 @@ class ConfigStore:
 
     def _migrate_star_ratings(self) -> None:
         """Untouched old star ratings move to the new Green 5 → Red 2 scale; custom ones are kept."""
-        saved = self.data.get("star_ratings")
+        settings = self.data.setdefault("settings", {})
+        saved = settings.get("star_ratings")
         if isinstance(saved, dict) and {str(k).upper(): v for k, v in saved.items()} == OLD_STAR_RATINGS:
-            self.data["star_ratings"] = dict(DEFAULT_STAR_RATINGS)
+            settings["star_ratings"] = dict(DEFAULT_STAR_RATINGS)
             self.save()
 
     @property
