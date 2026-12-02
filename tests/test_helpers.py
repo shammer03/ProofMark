@@ -27,6 +27,25 @@ class Basics(unittest.TestCase):
         self.assertEqual(date, "2026-08-20")
         self.assertEqual(film, "Kodak Portra 400")
 
+    def test_listed_film_beats_a_lab_name_in_the_folder(self) -> None:
+        films = ["Fujifilm Provia 100F", "Kodak Ektacolor Pro 400", "Kodak Ektacolor Pro 800", "Candido 800"]
+        name = "2026-061_Ektacolor400_RFL-RFL121161-Provia-400-1"
+        self.assertEqual(pm.parse_folder_info(name, films)[1], "Kodak Ektacolor Pro 400")
+        name = "2026-063_Ektacolor800_RFL-RFL121161-Provia-800"
+        self.assertEqual(pm.parse_folder_info(name, films)[1], "Kodak Ektacolor Pro 800")
+        self.assertEqual(pm.parse_folder_info("2026-064_Candido_RFL-RFL121161-Candido", films)[1], "Candido 800")
+
+    def test_film_alias_wins(self) -> None:
+        films = ["Kodak Gold 200", "LomoChrome Color '92 Sun-Kissed"]
+        aliases = {"LomoChrome Color '92 Sun-Kissed": ["LomoColor92"]}
+        name = "2026-065_LomoColor92_RFL-RFL121161-Lomography-92"
+        self.assertEqual(pm.parse_folder_info(name, films, aliases)[1], "LomoChrome Color '92 Sun-Kissed")
+
+    def test_iso_text_marks_push_and_pull(self) -> None:
+        self.assertEqual(pm.iso_text(400), "ISO 400")
+        self.assertEqual(pm.iso_text(400, 1), "ISO 400+, pushed +1")
+        self.assertEqual(pm.iso_text(400, -1), "ISO 400-, pulled -1")
+
     def test_frame_numbers(self) -> None:
         saved = dict(pm.NUMBERING)
         try:

@@ -149,6 +149,15 @@ class RollFile(unittest.TestCase):
         self.assertEqual(again.hidden, {1})
         self.assertEqual(again.label(1), "—")
 
+    def test_gear_and_push_stay_with_the_roll(self) -> None:
+        folder = make_roll(Path(tempfile.mkdtemp()) / "roll", count=2, extras=False)
+        roll = pm.Roll(folder, "Kodak Ektacolor Pro 400", "Pentax Super-A", "Pentax SMC Pentax-A 50mm f/1.7")
+        roll.push = 1
+        roll.save_info()
+        again = pm.Roll(folder, "Fujifilm Provia 100F", "Pentax LX", "Other lens")  # a wrong guess loses
+        self.assertEqual((again.film, again.camera, again.lens, again.push),
+                         ("Kodak Ektacolor Pro 400", "Pentax Super-A", "Pentax SMC Pentax-A 50mm f/1.7", 1))
+
     def test_order_survives_new_files(self) -> None:
         folder = make_roll(Path(tempfile.mkdtemp()) / "roll", count=3, extras=False)
         roll = pm.Roll(folder, "", "", "")

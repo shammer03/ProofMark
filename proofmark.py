@@ -570,17 +570,34 @@ _BRANDS = {"kodak", "fujifilm", "fuji", "ilford", "cinestill", "rollei", "agfa",
            "kentmere", "adox", "harman", "fujichrome", "plus", "ii", "film", "the"}
 
 
-def parse_folder_info(name: str, film_names: list[str]) -> tuple[str, str]:
-    """(shot date "YYYY-MM-DD", film) read from a roll folder name like 2026-08-20_Kodak-Portra-400."""
+def iso_text(iso: int, push: int = 0) -> str:
+    """'ISO 400', or 'ISO 400+, pushed +1' / 'ISO 400-, pulled -1' for film developed off box speed."""
+    if not push:
+        return f"ISO {iso}"
+    return f"ISO {iso}{'+' if push > 0 else '-'}, {'pushed' if push > 0 else 'pulled'} {push:+d}"
+
+
+def parse_folder_info(name: str, film_names: list[str],
+                      aliases: Optional[dict[str, list[str]]] = None) -> tuple[str, str]:
+    """(shot date "YYYY-MM-DD", film) read from a roll folder name like 2026-08-20_Kodak-Portra-400.
+
+    A film's own aliases (archive codes such as "LomoColor92") win outright; "Ektacolor400" counts as
+    "ektacolor" + "400", so a listed film beats a lab's wrong name later in the folder name."""
     date = ""
     m = re.search(r"(19|20)\d\d[-_. ]?(0[1-9]|1[0-2])[-_. ]?(0[1-9]|[12]\d|3[01])", name)
     if m:
         digits = re.sub(r"\D", "", m.group(0))
         date = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
-    words = set(re.split(r"[\s_\-.]+", name.lower()))
+    parts = [w for w in re.split(r"[\s_\-.]+", name.lower().replace("'", "")) if w]
+    for film, names in (aliases or {}).items():
+        if any(a.lower().replace("'", "") in parts for a in names if a.strip()):
+            return date, film
+    words = set(parts)
+    for w in parts:  # ektacolor400 → ektacolor, 400
+        words.update(x for x in re.findall(r"[a-z]+|\d+", w) if x)
     best, best_score = "", 0.0
     for film in film_names:
-        need = [w for w in re.split(r"[\s\-]+", film.lower()) if w and w not in _BRANDS]
+        need = [w for w in re.split(r"[\s\-]+", film.lower().replace("'", "")) if w and w not in _BRANDS]
         names = [w for w in need if not w.isdigit()]       # gold, portra, hp5, 320t, tri, x ...
         hit = [w for w in names if w in words and (len(w) >= 3 or any(c.isdigit() for c in w) or len(names) > 1)]
         if not hit:  # an ISO number alone never identifies a film
@@ -610,6 +627,11 @@ class Roll:
         self.note = str(info.get("note") or "")
         self.keywords = [str(k) for k in info.get("keywords") or [] if str(k).strip()]
         self.positive = bool(info.get("positive"))  # scanned negatives shown as positives
+        # Gear chosen for this roll is kept with the roll, so reopening it never falls back to a guess.
+        self.film = str(info.get("film") or film)
+        self.camera = str(info.get("camera") or camera)
+        self.lens = str(info.get("lens") or lens)
+        self.push = int(info.get("push") or 0)  # stops pushed (+) or pulled (-) in development
         files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ALL_EXTS]
         files.sort(key=lambda p: natural_key(p.name))
         extra = [Path(x) for x in info.get("extra") or []]
@@ -657,6 +679,7 @@ class Roll:
             atomic_write_json(self.note_file, {
                 "version": 2, "title": self.title, "shot_date": self.shot_date, "lab": self.lab,
                 "note": self.note, "keywords": self.keywords, "positive": self.positive,
+                "film": self.film, "camera": self.camera, "lens": self.lens, "push": self.push,
                 "order": [self.key(i) for i in self.order], "hidden": sorted(self.key(i) for i in self.hidden),
                 "extra": [str(fr.path) for fr in self.frames if fr.path.parent != self.folder]})
         except OSError:
@@ -2729,10 +2752,16 @@ class RollInfoDialog(QDialog):
         self.positive = QCheckBox("These scans are negatives: show them as positives")
         self.positive.setChecked(roll.positive)
         self.positive.setToolTip("On screen and on printed or exported sheets only. Your files are never changed.")
+        self.push = QComboBox()
+        for n in (0, 1, 2, 3, -1, -2):
+            self.push.addItem("Normal" if n == 0 else f"{'Pushed' if n > 0 else 'Pulled'} {n:+d}", n)
+        self.push.setCurrentIndex(max(0, self.push.findData(roll.push)))
+        self.push.setToolTip("Shown in the film comment, e.g. \"ISO 400+, pushed +1\"")
         form = QFormLayout()
         form.addRow("Title", self.title)
         form.addRow("Shot date", self.date)
         form.addRow("Lab / developer", self.lab)
+        form.addRow("Development", self.push)
         form.addRow("Keywords", self.keywords)
         form.addRow("Notes", self.note)
         form.addRow("", self.positive)
@@ -2756,6 +2785,7 @@ class RollInfoDialog(QDialog):
         r.title, r.shot_date, r.lab = self.title.text().strip(), date, self.lab.text().strip()
         r.keywords = [k.strip() for k in self.keywords.text().split(",") if k.strip()]
         r.note = self.note.toPlainText().strip()
+        r.push = int(self.push.currentData() or 0)
         self.accept()
 
     @property
@@ -3348,7 +3378,7 @@ class RapidSyncWorker(QThread):
         rating = max(0, job.rating)
 
         if self.rapidraw_exif:
-            gear = [f"Film: {job.film} (ISO {job.iso})" if job.film else "",
+            gear = [f"Film: {job.film} ({iso_text(job.iso, int(job.roll.get('push') or 0))})" if job.film else "",
                     f"Camera: {job.camera}" if job.camera else "", f"Lens: {job.lens}" if job.lens else "",
                     f"Lab: {job.roll['lab']}" if job.roll.get("lab") else ""]
             values = {"Artist": job.artist, "Copyright": job.copyright,
@@ -5411,8 +5441,9 @@ class RollPage(QWidget):
         super().__init__(parent)
         self.cfg = cfg
         self.roll = Roll(folder, film, camera, lens)
-        guess_date, guess_film = parse_folder_info(folder.name, [f["name"] for f in cfg.films])
-        if not self.roll.film:  # no film saved for this roll: the folder name, else your default film
+        guess_date, guess_film = parse_folder_info(folder.name, [f["name"] for f in cfg.films],
+                                                   {f["name"]: list(f.get("aliases") or []) for f in cfg.films})
+        if not self.roll.film:  # no film saved for this roll: a listed film in the folder name, else your default
             self.roll.film = guess_film or cfg.profile.get("film", "")
         if not self.roll.shot_date:
             self.roll.shot_date = guess_date
@@ -5538,6 +5569,7 @@ class RollPage(QWidget):
         self.roll.film = self.film_combo.currentData() or ""
         self.roll.camera = self.camera_combo.currentData() or ""
         self.roll.lens = self.lens_combo.currentData() or ""
+        self.roll.save_info()  # remembered with the roll from now on
         self._sync_dirty.update(range(len(self.roll.frames)))
         self._schedule_sync()
         self.dirty.emit()
@@ -5566,7 +5598,7 @@ class RollPage(QWidget):
                        prof.get("copyright", ""), self.roll.camera, self.roll.lens,
                        int(self.cfg.film_meta(self.roll.film).get("iso", 400)), self.roll.film, fr.extras(),
                        {"title": self.roll.display_title, "shot_date": self.roll.shot_date, "lab": self.roll.lab,
-                        "keywords": list(self.roll.keywords)})
+                        "keywords": list(self.roll.keywords), "push": self.roll.push})
 
     def flush_sync(self, everything: bool = False) -> None:
         """Sync the changed frames now (or every frame)."""
