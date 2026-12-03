@@ -1,0 +1,179 @@
+"""Star rounds (review N-star photos, K keeps the best), the Group Similar toggle and the New Job button."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from support import SheetDriver, make_roll, pm, pump
+
+
+class RoundTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = make_roll(Path(tempfile.mkdtemp()) / "2026-070_Test", count=8, extras=False)
+        self.d = SheetDriver(self.dir)
+        self.c = self.d.canvas
+        self.win = self.d.win
+        for n, fr in enumerate(self.c.frames):  # frames 0-5 have one star, 6-7 none
+            fr.user_rating = 1 if n < 6 else 0
+
+    def tearDown(self) -> None:
+        self.d.close()
+
+    def look_at(self, i: int) -> None:
+        self.c.hover_index = i
+        for _ in range(3):
+            self.c._review_tick()
+
+    def test_round_shows_only_that_star_level_and_up(self) -> None:
+        self.win.set_round(1)
+        self.c._refresh_order()
+        self.assertEqual(self.c.round, 1)
+        self.assertEqual(sorted(self.c.order), [0, 1, 2, 3, 4, 5])
+        self.assertFalse(self.win.filter_combo.isEnabled())
+
+    def test_k_keeps_for_the_next_round_and_k_again_undoes(self) -> None:
+        self.win.set_round(1)
+        self.c.hover_index, self.c._kbd_nav = 2, False
+        self.c.keep_frame()
+        self.assertEqual(self.c.frames[2].rating, 2)
+        self.c.keep_frame()
+        self.assertEqual(self.c.frames[2].rating, 1)
+        self.c.keep_frame()
+        self.c.undo()
+        self.assertEqual(self.c.frames[2].rating, 1)
+
+    def test_kept_photos_stay_on_the_sheet(self) -> None:
+        self.win.set_round(1)
+        self.c.hover_index = 0
+        self.c.keep_frame()
+        self.c.frames[1].user_rating = 0  # dropped below the round: still shown until the round changes
+        self.c._refresh_order()
+        self.assertIn(0, self.c.order)
+        self.assertIn(1, self.c.order)
+
+    def test_next_round_waits_for_every_photo_and_for_the_click(self) -> None:
+        self.win.set_round(1)
+        for i in range(5):
+            self.look_at(i)
+        self.c.hover_index = 0
+        self.c.keep_frame()
+        self.win._update_round_ui()
+        self.assertFalse(self.win.next_round_action.isEnabled())
+        self.assertIn("1 to review", self.win.round_label.text())
+        self.win.next_round()  # not ready: nothing happens
+        self.assertEqual(self.c.round, 1)
+        self.look_at(5)
+        self.win._update_round_ui()
+        self.assertTrue(self.win.next_round_action.isEnabled())
+        self.assertEqual(self.c.round, 1, "the next round must never start by itself")
+        self.win.next_round_action.trigger()
+        self.assertEqual(self.c.round, 2)
+        self.c._refresh_order()
+        self.assertEqual(self.c.order, [0])
+
+    def test_a_quick_pass_over_a_frame_is_not_a_review(self) -> None:
+        self.win.set_round(1)
+        self.c.hover_index = 3
+        self.c._review_tick()
+        self.c.hover_index = 4
+        self.c._review_tick()
+        self.assertEqual(self.c.reviewed, set())
+
+    def test_compare_counts_both_photos_as_reviewed(self) -> None:
+        self.win.set_round(1)
+        self.c.hover_index = 1
+        self.c.toggle_compare(True)
+        self.c.hover_index = 4
+        for _ in range(3):
+            self.c._review_tick()
+        self.assertEqual(self.c.reviewed, {1, 4})
+
+    def test_round_survives_reopening_the_roll(self) -> None:
+        self.win.set_round(1)
+        self.look_at(0)
+        self.c._save_round()
+        self.win.close_tab(self.win.tabs.indexOf(self.d.page))
+        page = self.win.open_roll(self.dir)
+        self.d.wait_loaded(page)
+        self.assertEqual(page.canvas.round, 1)
+        self.assertEqual(len(page.canvas.round_members), 6)
+        self.assertEqual(page.canvas.reviewed, {0})
+
+    def test_clicking_the_lit_star_stops_the_round(self) -> None:
+        self.win.set_round(2)
+        self.win.set_round(2)
+        self.assertEqual(self.c.round, 0)
+        self.assertTrue(self.win.filter_combo.isEnabled())
+
+    def test_round_frames_paint(self) -> None:
+        self.win.set_round(1)
+        self.c.hover_index = 0
+        self.c.keep_frame()
+        self.c.viewport().repaint()
+        pump()
+
+
+class GroupToggleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = make_roll(Path(tempfile.mkdtemp()) / "roll", count=6, extras=False)
+        self.d = SheetDriver(self.dir)
+        self.c = self.d.canvas
+
+    def tearDown(self) -> None:
+        self.d.close()
+
+    def test_group_then_ungroup_restores_the_order(self) -> None:
+        before = list(self.c.roll.order)
+        pm.similar_groups, real = (lambda order, h, limit=16: [[order[0], order[3]], [order[1]], [order[2]],
+                                                              [order[4]], [order[5]]]), pm.similar_groups
+        try:
+            self.d.win.group_action.trigger()
+        finally:
+            pm.similar_groups = real
+        self.assertTrue(self.c.grouped)
+        self.assertTrue(self.d.win.group_action.isChecked())
+        self.assertEqual(self.c.roll.order[:2], [before[0], before[3]])
+        self.c.frames[3].user_rating = 4  # stars given while grouped stay
+        self.d.win.group_action.trigger()
+        self.assertFalse(self.c.grouped)
+        self.assertFalse(self.d.win.group_action.isChecked())
+        self.assertEqual(self.c.roll.order, before)
+        self.assertEqual(self.c.frames[3].rating, 4)
+        info = json.loads((self.dir / ".proofmark-roll.json").read_text())
+        self.assertIsNone(info.get("ungrouped"))
+
+    def test_grouping_is_remembered(self) -> None:
+        pm.similar_groups, real = (lambda order, h, limit=16: [[order[0], order[2]]] + [[i] for i in order if i not in
+                                                              (order[0], order[2])]), pm.similar_groups
+        try:
+            self.c.toggle_group()
+        finally:
+            pm.similar_groups = real
+        info = json.loads((self.dir / ".proofmark-roll.json").read_text())
+        self.assertIsInstance(info.get("ungrouped"), list)
+        self.assertTrue(pm.Roll(self.dir, "", "", "").ungrouped)
+
+    def test_no_look_alikes_leaves_the_toggle_off(self) -> None:
+        pm.similar_groups, real = (lambda order, h, limit=16: [[i] for i in order]), pm.similar_groups
+        try:
+            self.d.win.group_action.trigger()
+        finally:
+            pm.similar_groups = real
+        self.assertFalse(self.c.grouped)
+        self.assertFalse(self.d.win.group_action.isChecked())
+
+
+class WelcomeTest(unittest.TestCase):
+    def test_new_job_button_sits_under_import_and_matches_it(self) -> None:
+        win = pm.MainWindow(pm.ConfigStore())
+        w = win.welcome
+        self.assertEqual(w.job_btn.objectName(), w.import_btn.objectName())
+        self.assertIn("New Job", w.job_btn.text())
+        win.close()
+        win.deleteLater()
+
+
+if __name__ == "__main__":
+    unittest.main()

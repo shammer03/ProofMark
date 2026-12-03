@@ -646,6 +646,17 @@ class Roll:
         self.order = sorted(range(len(self.frames)), key=lambda i: (pos.get(self.key(i), 10 ** 6), i))
         hidden = set(info.get("hidden") or [])
         self.hidden = {i for i in range(len(self.frames)) if self.key(i) in hidden}
+        self._load_cull_state(info)
+
+    def _load_cull_state(self, info: dict[str, Any]) -> None:
+        """The order before Group Similar (None = not grouped) and the star round in progress."""
+        ug = info.get("ungrouped")
+        self.ungrouped: Optional[list[str]] = [str(k) for k in ug] if isinstance(ug, list) else None
+        rd = info.get("round")
+        self.round_state: dict[str, Any] = rd if isinstance(rd, dict) else {}
+
+    def cull_state(self) -> dict[str, Any]:
+        return {"ungrouped": self.ungrouped, "round": self.round_state or None}
 
     @property
     def note_file(self) -> Path:
@@ -685,7 +696,7 @@ class Roll:
                 "note": self.note, "keywords": self.keywords, "positive": self.positive,
                 "film": self.film, "camera": self.camera, "lens": self.lens, "push": self.push,
                 "order": [self.key(i) for i in self.order], "hidden": sorted(self.key(i) for i in self.hidden),
-                "extra": [str(fr.path) for fr in self.frames if fr.path.parent != self.folder]})
+                "extra": [str(fr.path) for fr in self.frames if fr.path.parent != self.folder], **self.cull_state()})
         except OSError:
             pass
 
@@ -808,6 +819,7 @@ class JobRoll(Roll):
         self.order = []
         self.hidden = set()
         self.missing: list[str] = []            # rolls that could not be found (unplugged drive…)
+        self._load_cull_state(info)
         self.gather(list(info.get("order") or []), set(info.get("hidden") or []))
 
     @property
@@ -928,7 +940,8 @@ class JobRoll(Roll):
                 "version": 1, "kind": "proofmark-job", "title": self.title, "client": self.client,
                 "shot_date": self.shot_date, "note": self.note, "rule": self.rule,
                 "rolls": [str(f) for f in self.source_folders], "pinned": [str(p) for p in self.pinned],
-                "order": [self.key(i) for i in self.order], "hidden": sorted(self.key(i) for i in self.hidden)})
+                "order": [self.key(i) for i in self.order], "hidden": sorted(self.key(i) for i in self.hidden),
+                **self.cull_state()})
         except OSError:
             pass
 
@@ -2924,14 +2937,28 @@ class WelcomePage(QWidget):
             self.import_btn.setIcon(ic.pixmap(QSize(24, 24), QIcon.Normal, QIcon.On))
             self.import_btn.setIconSize(QSize(24, 24))
         self.import_btn.clicked.connect(win.import_roll)
+        self.job_btn = QPushButton("  New Job…")
+        self.job_btn.setObjectName("welcomeImport")
+        self.job_btn.setToolTip("Several rolls of one shoot on one sheet: their starred frames together (Ctrl+J)")
+        ic = tool_icon("tool:job")
+        if ic is not None:
+            self.job_btn.setIcon(ic.pixmap(QSize(24, 24), QIcon.Normal, QIcon.On))
+            self.job_btn.setIconSize(QSize(24, 24))
+        self.job_btn.clicked.connect(win.new_job)
+        self.import_btn.setMinimumWidth(260)
+        self.job_btn.setMinimumWidth(260)
         hint = QLabel("Pick one or more roll folders (Ctrl / Shift for several), or drop folders anywhere on this window")
         hint.setAlignment(Qt.AlignCenter)
         hint.setStyleSheet("color:#888;")
         row = QHBoxLayout()
         row.addStretch(1)
-        row.addWidget(self.import_btn)
+        buttons = QVBoxLayout()
+        buttons.setSpacing(12)
+        buttons.addWidget(self.import_btn)
+        buttons.addWidget(self.job_btn)
+        row.addLayout(buttons)
         row.addStretch(1)
-        self.recent_title = QLabel("Recent rolls")
+        self.recent_title = QLabel("Recent rolls and jobs")
         self.recent_title.setAlignment(Qt.AlignCenter)
         self.recent_title.setStyleSheet("color:#bbb; font-weight: bold; margin-top: 18px;")
         self.recent_box = QVBoxLayout()
@@ -2958,7 +2985,8 @@ class WelcomePage(QWidget):
         self.recent_title.setVisible(bool(folders))
         for f in folders:
             p = Path(f)
-            b = QPushButton(f"{p.name}      ·  in {p.parent.name or p.parent}")
+            name = ("Job: " + p.name) if is_job_folder(p) else p.name
+            b = QPushButton(f"{name}      ·  in {p.parent.name or p.parent}")
             b.setToolTip(f)  # the full path only on hover
             b.setObjectName("recentRoll")
             b.setMinimumWidth(520)
@@ -3250,6 +3278,24 @@ def _draw_glyph(kind: str, p: QPainter, s: float) -> None:
         for ang in (0.5, -0.5):
             ca, sa = math.cos(ang), math.sin(ang)
             p.drawLine(tip, QPointF(tip.x() - a * (tx * ca - ty * sa), tip.y() - a * (tx * sa + ty * ca)))
+    elif kind == "group":  # two look-alike frames pulled together, one apart
+        w, h = s * 0.30, s * 0.24
+        p.drawRect(QRectF(m * 0.6, s * 0.22, w, h))
+        p.drawRect(QRectF(m * 0.6 + w * 0.35, s * 0.22 + h * 0.45, w, h))
+        p.drawRect(QRectF(s - m * 0.6 - w, s * 0.58, w, h))
+        p.drawLine(QPointF(s * 0.55, s * 0.32), QPointF(s * 0.78, s * 0.32))
+    elif kind == "next-round":  # a star with an arrow onward
+        cx, cy, r = s * 0.36, s * 0.52, s * 0.28
+        pts = [QPointF(cx + r * math.cos(-math.pi / 2 + 4 * math.pi / 5 * i),
+                       cy + r * math.sin(-math.pi / 2 + 4 * math.pi / 5 * i)) for i in range(6)]
+        p.drawPolyline(pts)
+        a, b = QPointF(s * 0.66, s * 0.52), QPointF(s - m * 0.5, s * 0.52)
+        p.drawLine(a, b)
+        p.drawPolyline([QPointF(b.x() - s * 0.13, s * 0.39), b, QPointF(b.x() - s * 0.13, s * 0.65)])
+    elif kind == "job":  # three film frames from different rolls, stacked
+        w, h = s * 0.5, s * 0.34
+        for k in range(3):
+            p.drawRect(QRectF(m * 0.5 + k * s * 0.14, m * 0.6 + k * s * 0.18, w, h))
     elif kind == "filter":  # a funnel
         p.drawPolygon([QPointF(m, m * 1.2), QPointF(s - m, m * 1.2), QPointF(s * 0.58, s * 0.55),
                        QPointF(s * 0.58, s - m), QPointF(s * 0.42, s - m * 1.6), QPointF(s * 0.42, s * 0.55)])
@@ -4393,6 +4439,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
     compareChanged = Signal(bool)
     status = Signal(str)
     brushChanged = Signal(float, str)
+    roundChanged = Signal()  # star round started / stopped, a frame reviewed or kept
 
     def __init__(self, roll: Roll, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -4447,6 +4494,20 @@ class ContactSheetCanvas(QAbstractScrollArea):
         self._expo: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
         self._press: Optional[dict[str, Any]] = None  # a press waiting to be a click (zoom) or a drag (draw)
         self._pix_cache: "OrderedDict[tuple[Path, int], QPixmap]" = OrderedDict()
+        # Star rounds: review every N-star frame, keep the best by raising them to N+1, then the next round.
+        self.round = 0                      # 0 = no round, else the star level being reviewed
+        self.round_members: set[int] = set()  # frames in this round (fixed when it starts: nothing vanishes)
+        self.reviewed: set[int] = set()     # frames you have looked at in this round
+        self._dwell: dict[int, int] = {}    # ticks the mouse / loupe / compare has rested on a frame
+        self._review_timer = QTimer(self)
+        self._review_timer.setInterval(300)
+        self._review_timer.timeout.connect(self._review_tick)
+        self._round_save = QTimer(self)
+        self._round_save.setSingleShot(True)
+        self._round_save.setInterval(1500)
+        self._round_save.timeout.connect(self._save_round)
+        self.marksChanged.connect(self._mark_reviewed)  # rating, keeping, rejecting or marking counts as reviewed
+        self._restore_round()
 
         self.setFrameShape(QFrame.NoFrame)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -4631,19 +4692,25 @@ class ContactSheetCanvas(QAbstractScrollArea):
 
     def _refresh_order(self) -> None:
         hidden = self.roll.hidden
-        if self.filter == "hidden":
+        if self.round:
+            self.order = [i for i in self.roll.order if i in self.round_members and i not in hidden]
+        elif self.filter == "hidden":
             self.order = [i for i in self.roll.order if i in hidden]
         else:
             self.order = [i for i in self.roll.order if i not in hidden and frame_passes(self.frames[i], self.filter)]
         self._pos = {i: k for k, i in enumerate(self.order)}
 
     # ── frame order: move / reverse / sort / hide (all undoable) ────────────
-    def _set_order(self, order: list[int], hidden: set[int], message: str) -> None:
-        before = (list(self.roll.order), set(self.roll.hidden))
-        if before == (order, hidden):
+    _KEEP: Any = object()
+
+    def _set_order(self, order: list[int], hidden: set[int], message: str, ungrouped: Any = _KEEP) -> None:
+        if ungrouped is ContactSheetCanvas._KEEP:
+            ungrouped = self.roll.ungrouped
+        before = (list(self.roll.order), set(self.roll.hidden), self.roll.ungrouped)
+        if before == (order, hidden, ungrouped):
             return
-        self.roll.order, self.roll.hidden = list(order), set(hidden)
-        self._record(("order", -1, before, (list(order), set(hidden))))
+        self.roll.order, self.roll.hidden, self.roll.ungrouped = list(order), set(hidden), ungrouped
+        self._record(("order", -1, before, (list(order), set(hidden), ungrouped)))
         self._order_changed(message)
 
     def _order_changed(self, message: str = "") -> None:
@@ -4686,18 +4753,133 @@ class ContactSheetCanvas(QAbstractScrollArea):
         order = sorted(self.roll.order, key=lambda i: natural_key(self.frames[i].name))
         self._set_order(order, self.roll.hidden, "Frames sorted by file name")
 
-    def group_similar(self) -> None:
-        """Put look-alike frames side by side (same pose shot on different rolls), keeping the sheet's order otherwise."""
+    @property
+    def grouped(self) -> bool:
+        return self.roll.ungrouped is not None
+
+    def toggle_group(self) -> None:
+        """Group Similar on / off. Off puts the sheet back in the order it had before grouping."""
+        if self.grouped:
+            pos = {k: n for n, k in enumerate(self.roll.ungrouped or [])}
+            order = sorted(self.roll.order, key=lambda i: (pos.get(self.roll.key(i), 10 ** 6), self.roll.order.index(i)))
+            self._set_order(order, self.roll.hidden, "Back to the order before grouping", ungrouped=None)
+            return
         shown = [i for i in self.roll.order if i not in self.roll.hidden]
         hashes = {i: frame_hash(self.frames[i]) for i in shown}
         if any(h is None for h in hashes.values()):
             self.status.emit("Wait until every frame has loaded, then group again.")
+            self.orderChanged.emit()
             return
         groups = similar_groups(shown, hashes)  # type: ignore[arg-type]
-        order = [i for g in groups for i in g] + [i for i in self.roll.order if i in self.roll.hidden]
         n = sum(1 for g in groups if len(g) > 1)
-        self._set_order(order, self.roll.hidden, f"{n} group(s) of similar shots put side by side (Ctrl+Z undoes)"
-                        if n else "No look-alike frames found")
+        if not n:
+            self.status.emit("No look-alike frames found — the order is unchanged")
+            self.orderChanged.emit()
+            return
+        order = [i for g in groups for i in g] + [i for i in self.roll.order if i in self.roll.hidden]
+        self._set_order(order, self.roll.hidden,
+                        f"{n} group(s) of similar shots put side by side — press Group again to undo",
+                        ungrouped=[self.roll.key(i) for i in self.roll.order])
+
+    group_similar = toggle_group
+
+    # ── star rounds ────────────────────────────────────────────────────────
+    def start_round(self, level: int) -> None:
+        """Review the frames rated `level` or better (0 stops rounds). Kept frames stay on the sheet, dimmed."""
+        level = max(0, min(5, int(level)))
+        self.round = level
+        if level:
+            self.round_members = {i for i, fr in enumerate(self.frames) if fr.rating >= level}
+            self.reviewed = set()
+            self.roll.round_state = {"level": level, "members": [self.roll.key(i) for i in sorted(self.round_members)],
+                                     "reviewed": []}
+            self.status.emit(f"Round {level}: {len(self.round_members)} photo(s) rated {level} ★ or better. "
+                             f"K keeps a photo (raises it to {min(5, level + 1)} ★)")
+            self._review_timer.start()
+        else:
+            self.round_members, self.reviewed = set(), set()
+            self.roll.round_state = {}
+            self._review_timer.stop()
+        self._dwell = {}
+        self.roll.save_info()
+        self.verticalScrollBar().setValue(0)
+        self._update_scrollbar()
+        self.roundChanged.emit()
+        self.viewport().update()
+
+    def _restore_round(self) -> None:
+        rd = self.roll.round_state
+        level = int(rd.get("level") or 0) if rd else 0
+        if not 1 <= level <= 5:
+            return
+        idx = {self.roll.key(i): i for i in range(len(self.frames))}
+        self.round = level
+        self.round_members = {idx[k] for k in rd.get("members") or [] if k in idx}
+        self.reviewed = {idx[k] for k in rd.get("reviewed") or [] if k in idx} & self.round_members
+        self._review_timer.start()
+
+    def _save_round(self) -> None:
+        if self.round:
+            self.roll.round_state = {"level": self.round,
+                                     "members": [self.roll.key(i) for i in sorted(self.round_members)],
+                                     "reviewed": [self.roll.key(i) for i in sorted(self.reviewed)]}
+            self.roll.save_info()
+
+    def _mark_reviewed(self, idx: int) -> None:
+        if self.round and idx in self.round_members and idx not in self.reviewed:
+            self.reviewed.add(idx)
+            self._round_save.start()
+            self.roundChanged.emit()
+            self.viewport().update()
+
+    def _review_tick(self) -> None:
+        """A frame you rest on for about half a second (hover, loupe, compare or arrow keys) counts as reviewed."""
+        if not self.round or not self.isVisible():
+            return
+        looked = set()
+        if 0 <= self.hover_index < len(self.frames):
+            looked.add(self.hover_index)
+        if self.loupe_locked:
+            looked.add(self.locked_index)
+        if self.compare:
+            looked.add(self.compare_a)
+        if self._kbd_nav and self.selected >= 0:
+            looked.add(self.selected)
+        self._dwell = {i: self._dwell.get(i, 0) + 1 for i in looked}
+        for i, n in self._dwell.items():
+            if n >= 2:
+                self._mark_reviewed(i)
+
+    def round_stats(self) -> dict[str, int]:
+        shown = [i for i in self.round_members if i not in self.roll.hidden]
+        kept = sum(1 for i in shown if self.frames[i].rating > self.round)
+        return {"photos": len(shown), "kept": kept, "to_review": sum(1 for i in shown if i not in self.reviewed),
+                "rejected": sum(1 for i in shown if self.frames[i].rejected)}
+
+    @property
+    def round_complete(self) -> bool:
+        st = self.round_stats() if self.round else {}
+        return bool(self.round and st["photos"] and not st["to_review"])
+
+    def keep_frame(self) -> None:
+        """K: keep the photo for the next round (one star more). Again takes it back."""
+        idx = self._target_frame()
+        if idx < 0:
+            return
+        fr = self.frames[idx]
+        if fr.rejected:
+            self.status.emit(f"Frame {self.roll.label(idx)} is rejected — Shift+X un-rejects it first")
+            return
+        if self.round:
+            if self.round >= 5:
+                self.status.emit("Round 5 is the final round: these are the client's photos")
+                return
+            new = self.round if fr.rating > self.round else self.round + 1
+        else:
+            new = min(5, max(0, fr.rating) + 1)
+        self._set_frame_state(idx, new, fr.note)
+        word = "kept" if not self.round or new > self.round else "no longer kept"
+        self.status.emit(f"Frame {self.roll.label(idx)}: {new} ★ ({word})")
 
     def toggle_hidden(self) -> None:
         idx = self._target_frame()
@@ -4972,8 +5154,10 @@ class ContactSheetCanvas(QAbstractScrollArea):
         elif kind == "rotate":
             self._rotate(idx, -op[2] if undo else op[2])
         elif kind == "order":
-            order, hidden = op[2] if undo else op[3]
+            order, hidden, *rest = op[2] if undo else op[3]
             self.roll.order, self.roll.hidden = list(order), set(hidden)
+            if rest:
+                self.roll.ungrouped = rest[0]
             self._order_changed()
         return idx
 
@@ -5209,14 +5393,17 @@ class ContactSheetCanvas(QAbstractScrollArea):
         p.setClipRect(cell)
         p.fillRect(cell, C_FILM)
         p.fillRect(slot, QColor("#0D0D0D"))
+        kept = bool(self.round) and fr.rating > self.round
         if fr.thumb is not None:
-            p.setOpacity(0.5 if fr.rejected else 1.0)
+            p.setOpacity(0.5 if fr.rejected else 0.55 if kept else 1.0)
             p.drawPixmap(img, fr.thumb, QRectF(fr.thumb.rect()))
             p.setOpacity(1.0)
         else:
             p.setPen(QColor("#555555"))
             p.drawText(slot, Qt.AlignCenter, "can't open" if fr.error else "loading…")
         paint_frame_badges(p, slot, img, fr)
+        if self.round:
+            self._paint_round_badge(p, img, kept, i in self.reviewed)
         self._paint_rebate(p, i, cell)
         p.setPen(QPen(QColor("#1C1C1C"), 1))
         p.drawRect(cell.adjusted(0.5, 0.5, -0.5, -0.5))
@@ -5232,6 +5419,20 @@ class ContactSheetCanvas(QAbstractScrollArea):
         elif i == self.hover_index and not self.loupe_locked:
             p.setPen(QPen(C_AMBER_DIM, 1.5))
             p.drawRect(cell.adjusted(1, 1, -1, -1))
+        p.restore()
+
+    def _paint_round_badge(self, p: QPainter, img: QRectF, kept: bool, reviewed: bool) -> None:
+        """Top left of a photo in a round: ▲ kept for the next round, an amber dot = not looked at yet."""
+        r = max(5.0, min(img.width(), img.height()) * 0.07)
+        x, y = img.x() + r * 0.6, img.y() + r * 0.6
+        p.save()
+        p.setPen(QPen(QColor("#000000"), max(1.0, r * 0.15)))
+        if kept:
+            p.setBrush(QColor("#46A758"))
+            p.drawPolygon([QPointF(x + r, y), QPointF(x + 2 * r, y + 1.7 * r), QPointF(x, y + 1.7 * r)])
+        elif not reviewed:
+            p.setBrush(C_AMBER)
+            p.drawEllipse(QRectF(x, y, r * 1.1, r * 1.1))
         p.restore()
 
     def _paint_rebate(self, p: QPainter, i: int, cell: QRectF) -> None:
@@ -5641,6 +5842,9 @@ class ContactSheetCanvas(QAbstractScrollArea):
             return
         if mods & Qt.AltModifier and Qt.Key_1 <= key <= Qt.Key_4:
             self.set_brush_color(BRUSH_COLORS[key - Qt.Key_1][1])
+            return
+        if key == Qt.Key_K and not mods & (Qt.AltModifier | Qt.ShiftModifier):
+            self.keep_frame()
             return
         if mods & Qt.AltModifier and key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
             step = {Qt.Key_Left: -1, Qt.Key_Right: 1, Qt.Key_Up: -self.columns, Qt.Key_Down: self.columns}[key]
@@ -6341,6 +6545,8 @@ KEYS_TEXT = (
     "Arrow keys / Home / End  Move between frames     1-5  Rate     0  Clear rating\n"
     "Shift+X  Reject / un-reject     N  Frame note     Ctrl+] / Ctrl+[  Rotate     Space  Enlarge\n"
     "Star colours rate too: green 5, red 5, yellow 4, silver 3 (Settings ▸ Files & Sync)\n"
+    "STAR ROUNDS  (toolbar 1★…5★)  Review the N-star photos; K keeps one (one star more, K again undoes);\n"
+    "kept photos dim with a green ▲, an amber dot = not looked at yet; Next Round lights up when all are seen\n"
     "6 / 7 / 8 / 9  Colour label red / yellow / green / blue (again removes it; purple in Frame ▸ Colour Label)\n\n"
     "FRAME ORDER\n"
     "Ctrl+drag a frame  Move it     Alt+arrows  Move the frame     Ctrl+Shift+H  Hide / show on the sheet\n"
@@ -6483,7 +6689,10 @@ class MainWindow(QMainWindow):
         m_frame.addAction("(or Ctrl+drag a frame to a new place)").setEnabled(False)
         m_frame.addAction("Reverse Frame Order").triggered.connect(lambda _c=False: self._canvas_call("reverse_order"))
         m_frame.addAction("Sort Frames by File Name").triggered.connect(lambda _c=False: self._canvas_call("sort_by_name"))
-        m_frame.addAction("Group Similar Shots Together").triggered.connect(lambda _c=False: self._canvas_call("group_similar"))
+        m_frame.addAction("Group Similar Shots / Undo Grouping").triggered.connect(lambda _c=False: self._canvas_call("toggle_group"))
+        m_frame.addSeparator()
+        m_frame.addAction("Keep for Next Round (one star more)\tK").triggered.connect(lambda _c=False: self._canvas_call("keep_frame"))
+        self._act(m_frame, "Next Round", self.next_round)
         self._act(m_frame, "Refresh Job (add newly starred frames)", self.refresh_job, "Ctrl+Shift+R")
         self._act(m_frame, "Hide / Show Frame on the Sheet", lambda: self._canvas_call("toggle_hidden"), "Ctrl+Shift+H")
         self._act(m_frame, "Add Photos to This Roll…", self.add_photos, "Ctrl+Shift+O")
@@ -6567,6 +6776,15 @@ class MainWindow(QMainWindow):
         self.compare_action.setToolTip("2-up compare  (C)  — hover to change [B]; C / Esc exits")
         self.compare_action.triggered.connect(self._compare_clicked)
         tb.addAction(self.compare_action)
+        self.group_action = QAction("Group Similar", self)
+        _ic = tool_icon("tool:group")
+        if _ic is not None:
+            self.group_action.setIcon(_ic)
+        self.group_action.setCheckable(True)
+        self.group_action.setToolTip("Group Similar: look-alike shots side by side (same pose, any roll).\n"
+                                     "Press again to put the sheet back in its old order. Stars are never changed.")
+        self.group_action.triggered.connect(lambda _c=False: self._canvas_call("toggle_group"))
+        tb.addAction(self.group_action)
         for text, steps, tip in (("Rotate left", -1, "Rotate the frame counter-clockwise  (Ctrl+[)"),
                                  ("Rotate right", 1, "Rotate the frame clockwise  (Ctrl+])")):
             act = QAction(text, self)
@@ -6657,6 +6875,33 @@ class MainWindow(QMainWindow):
             act.setToolTip(tip)
             act.triggered.connect(lambda _c=False, n=name: self._canvas_call(n))
             bb.addAction(act)
+        bb.addSeparator()
+        self.round_caption = QLabel(" Round ")
+        self.round_caption.setToolTip("Star rounds: review the N-star photos, press K on the keepers\n"
+                                      "(they go up one star), then Next Round. Click the lit star again to stop.")
+        bb.addWidget(self.round_caption)
+        self.round_actions: dict[int, QAction] = {}
+        rgroup = QActionGroup(self)
+        rgroup.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
+        for n in range(1, 6):
+            act = QAction(f"{n}★", self)
+            act.setCheckable(True)
+            act.setToolTip(f"Round {n}: review the {n} ★ photos (and better); K keeps one for round {min(5, n + 1)}"
+                           if n < 5 else "Round 5: the final photos for the client")
+            act.triggered.connect(lambda _c=False, lv=n: self.set_round(lv))
+            rgroup.addAction(act)
+            bb.addAction(act)
+            self.round_actions[n] = act
+        self.next_round_action = QAction("Next Round", self)
+        _ic = tool_icon("tool:next-round")
+        if _ic is not None:
+            self.next_round_action.setIcon(_ic)
+        self.next_round_action.setEnabled(False)
+        self.next_round_action.triggered.connect(lambda _c=False: self.next_round())
+        bb.addAction(self.next_round_action)
+        self.round_label = QLabel("")
+        self.round_label.setStyleSheet("color:#ccc; padding: 0 8px;")
+        bb.addWidget(self.round_label)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         spacer.setStyleSheet("background: transparent;")
@@ -6769,7 +7014,61 @@ class MainWindow(QMainWindow):
         w = self.tabs.currentWidget()
         return w if isinstance(w, RollPage) else None
 
+    # ── star rounds ────────────────────────────────────────────────────────
+    def set_round(self, level: int) -> None:
+        """Toolbar star: start that round; clicking the lit star again stops rounds."""
+        page = self.current_page()
+        if page is None:
+            self.statusBar().showMessage("Import a roll first.", 4000)
+            self._update_round_ui()
+            return
+        page.canvas.start_round(0 if page.canvas.round == level else level)
+        page.canvas.setFocus()
+        self.mark_dirty()
+
+    def next_round(self) -> None:
+        """Only when you click it, and only once every photo of the round has been looked at."""
+        page = self.current_page()
+        if page is None or not page.canvas.round_complete or page.canvas.round >= 5:
+            self._update_round_ui()
+            return
+        page.canvas.start_round(page.canvas.round + 1)
+        page.canvas.setFocus()
+
+    def _update_round_ui(self) -> None:
+        if not hasattr(self, "round_actions"):
+            return
+        page = self.current_page()
+        c = page.canvas if page is not None else None
+        level = c.round if c is not None else 0
+        for n, act in self.round_actions.items():
+            act.setChecked(n == level)
+        self.filter_combo.setEnabled(not level)
+        self.filter_combo.setToolTip("Show only some frames (printing follows this too)" if not level else
+                                     f"Round {level} decides what's on the sheet. Click the lit {level}★ to stop the round.")
+        if c is None or not level:
+            self.round_label.setText("")
+            self.next_round_action.setEnabled(False)
+            self.next_round_action.setToolTip("Start a round with one of the stars")
+        else:
+            st = c.round_stats()
+            pct = f" ({100 * st['kept'] // st['photos']}%)" if st["photos"] else ""
+            text = f"{st['photos']} photos · {st['kept']} kept{pct}"
+            text += f" · {st['to_review']} to review" if st["to_review"] else " · all reviewed"
+            self.round_label.setText(text)
+            ready = c.round_complete and level < 5
+            self.next_round_action.setEnabled(ready)
+            self.next_round_action.setToolTip(
+                f"Next Round: review the {level + 1} ★ photos" if ready else
+                "Round 5 is the final round" if level >= 5 else
+                f"Available once every photo in this round has been looked at ({st['to_review']} to go)")
+        if hasattr(self, "group_action"):
+            self.group_action.setChecked(bool(c is not None and c.grouped))
+
     def _wire_page(self, page: RollPage) -> None:
+        page.canvas.roundChanged.connect(self._update_round_ui)
+        page.canvas.marksChanged.connect(lambda _i: self._update_round_ui())
+        page.canvas.orderChanged.connect(self._update_round_ui)
         page.canvas.toolChanged.connect(self._canvas_tool_changed)
         page.canvas.brushChanged.connect(self._canvas_brush_changed)
         page.equipmentChanged.connect(self._refresh_all_equipment)
@@ -6969,6 +7268,7 @@ class MainWindow(QMainWindow):
     def _tab_changed(self, _i: int) -> None:
         page = self.current_page()
         self._show_roll_state()
+        self._update_round_ui()
         if page:
             self._canvas_compare_changed(page.canvas.compare)
             page.canvas.setFocus()
