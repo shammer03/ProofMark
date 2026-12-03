@@ -134,8 +134,8 @@ Image.MAX_IMAGE_PIXELS = None
 # ════════════════════════════════════════════════════════════════════════════
 
 APP_NAME = "ProofMark"
-APP_VERSION = "1.6.0"
-BUILD_NUMBER = 15
+APP_VERSION = "1.6.1"
+BUILD_NUMBER = 16
 BUILD_DATE = "2026-12-03"
 RELEASE_CHANNEL = "stable"
 APP_ID = "io.github.shammer03.ProofMark"  # reverse-DNS id used by Flatpak / AppStream; change to your own
@@ -145,6 +145,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 # Newest first. `release.py bump` inserts new entries at the marker.
 CHANGELOG: list[tuple[str, str, list[str]]] = [
     # <changelog-insert>
+    ("1.6.1", "2026-12-03", [
+        "A RapidRAW album for each job: the photos of the current round in RapidRAW's ProofMark group, to edit one after another without hunting across rolls (nothing is copied)",
+        'The album follows Next Round, the round stars and Ctrl+R; Send to RapidRAW on the job bar updates it any time',
+        'Job bar lists roll numbers only (films and folders in its tooltip)']),
     ("1.6.0", "2026-12-03", [
         "Jobs: several rolls of one shoot on one sheet (New Job), each frame keeping its own roll's film and gear",
         'Star rounds: the sheet is in the round of its lowest stars, K keeps a photo (K again undoes), Next Round moves on when you click it',
