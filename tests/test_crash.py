@@ -117,24 +117,21 @@ class SafeStartTest(unittest.TestCase):
         self.addCleanup(lambda: (win.close(), win.deleteLater(), pump(20)))
         return win
 
-    def test_normal_start_shows_the_button_and_opens_nothing(self) -> None:
+    def test_normal_start_opens_nothing_and_offers_file_menu(self) -> None:
         win = self.start(False)
-        self.assertFalse(win.welcome.session_btn.isHidden())
-        self.assertEqual(win.welcome.session_btn.objectName(), win.welcome.import_btn.objectName())
-        self.assertTrue(win.welcome.session_note.isHidden())
+        self.assertTrue(win.reopen_action.isEnabled())
+        self.assertFalse(hasattr(win.welcome, "session_btn"), "no extra button on the start page")
         self.assertEqual(win.pages(), [])
 
-    def test_after_a_crash_the_button_warns(self) -> None:
+    def test_after_a_crash_nothing_reopens(self) -> None:
         win = self.start(True)
-        self.assertFalse(win.welcome.session_btn.isHidden())
-        self.assertIn("closed unexpectedly", win.welcome.session_note.text())
         self.assertEqual(win.pages(), [])
 
-    def test_the_button_reopens_the_session(self) -> None:
+    def test_file_menu_reopens_the_session(self) -> None:
         win = self.start(False)
-        win.welcome.session_btn.click()
+        win.reopen_action.trigger()
         self.assertEqual([p.roll.folder for p in win.pages()], [self.roll])
-        self.assertTrue(win.welcome.session_btn.isHidden())
+        self.assertFalse(win.reopen_action.isEnabled())
 
     def test_waiting_session_is_kept_until_something_else_opens(self) -> None:
         win = self.start(False)
@@ -142,7 +139,7 @@ class SafeStartTest(unittest.TestCase):
         self.assertEqual(json.loads(pm.SESSION_FILE.read_text())["rolls"][0]["folder"], str(self.roll))
         other = make_roll(Path(tempfile.mkdtemp()) / "other", count=1, extras=False)
         win.open_roll(other)
-        self.assertTrue(win.welcome.session_btn.isHidden())
+        self.assertFalse(win.reopen_action.isEnabled())
         win.save_session()
         self.assertEqual(json.loads(pm.SESSION_FILE.read_text())["rolls"][0]["folder"], str(other))
 
@@ -150,7 +147,7 @@ class SafeStartTest(unittest.TestCase):
         pm.SESSION_FILE.unlink(missing_ok=True)
         win = pm.MainWindow(pm.ConfigStore())
         win.offer_session_restore()
-        self.assertTrue(win.welcome.session_btn.isHidden())
+        self.assertFalse(win.reopen_action.isEnabled())
         win.close()
         win.deleteLater()
 

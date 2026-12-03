@@ -2979,19 +2979,7 @@ class WelcomePage(QWidget):
             self.job_btn.setIcon(ic.pixmap(QSize(24, 24), QIcon.Normal, QIcon.On))
             self.job_btn.setIconSize(QSize(24, 24))
         self.job_btn.clicked.connect(win.new_job)
-        self.session_btn = QPushButton("  Reopen Last Session")
-        self.session_btn.setObjectName("welcomeImport")
-        ic = tool_icon("adw:document-open-recent")
-        if ic is not None:
-            self.session_btn.setIcon(ic.pixmap(QSize(24, 24), QIcon.Normal, QIcon.On))
-            self.session_btn.setIconSize(QSize(24, 24))
-        self.session_btn.clicked.connect(win.restore_session)
-        self.session_btn.hide()
-        self.session_note = QLabel("")
-        self.session_note.setAlignment(Qt.AlignCenter)
-        self.session_note.setStyleSheet("color:#E5484D;")
-        self.session_note.hide()
-        for b in (self.import_btn, self.job_btn, self.session_btn):
+        for b in (self.import_btn, self.job_btn):
             b.setMinimumWidth(320)
         hint = QLabel("Pick one or more roll folders (Ctrl / Shift for several), or drop folders anywhere on this window")
         hint.setAlignment(Qt.AlignCenter)
@@ -3002,8 +2990,7 @@ class WelcomePage(QWidget):
         buttons.setSpacing(12)
         buttons.addWidget(self.import_btn)
         buttons.addWidget(self.job_btn)
-        buttons.addWidget(self.session_btn)
-        buttons.addWidget(self.session_note)
+
         row.addLayout(buttons)
         row.addStretch(1)
         self.recent_title = QLabel("Recent rolls and jobs")
@@ -3026,11 +3013,8 @@ class WelcomePage(QWidget):
 
     def show_session(self, names: list[str], crashed: bool) -> None:
         """Reopen Last Session appears only when there is one; after a crash it says so."""
-        self.session_btn.setVisible(bool(names))
-        self.session_btn.setToolTip("Reopens:\n" + "\n".join(names) if names else "")
-        self.session_note.setText("ProofMark closed unexpectedly last time — reopen only if those rolls weren't the cause"
-                                  if names and crashed else "")
-        self.session_note.setVisible(bool(names and crashed))
+        self.win.reopen_action.setEnabled(bool(names))
+        self.win.reopen_action.setToolTip("Reopens:\n" + "\n".join(names) if names else "")
 
     def refresh(self) -> None:
         while self.recent_box.count():
@@ -3408,6 +3392,81 @@ def tool_icon(name: str) -> Optional[QIcon]:
 TOOL_ICONS = {T_INSPECT: "adw:system-search", T_STAR: "tool:star", T_REJECT: "tool:reject", T_PUSH: "tool:push",
               T_PULL: "tool:pull", T_CROP: "tool:crop", T_LINE: "tool:line", T_ARROW: "tool:arrow",
               T_RING: "tool:ring", T_ADJUST: "tool:move"}
+
+
+class MenuCombo(QToolButton):
+    """
+    A dropdown that takes one icon's width on the toolbar (the full choice is in its menu and tooltip).
+    It answers like the QComboBox it replaces. It lights up when set to anything but its first choice.
+    """
+
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, icon: str, caption: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.caption = caption
+        self._items: list[tuple[str, Any]] = []
+        self._index = -1
+        ic = tool_icon(icon)
+        if ic is not None:
+            self.setIcon(ic)
+        else:
+            self.setText(caption)
+        self.setPopupMode(QToolButton.InstantPopup)
+        self.setCheckable(True)
+        self._menu = QMenu(self)
+        self._group = QActionGroup(self)
+        self._group.setExclusive(True)
+        self.setMenu(self._menu)
+        self._tip = ""
+
+    def addItem(self, label: str, data: Any = None) -> None:  # noqa: N802
+        act = self._menu.addAction(label)
+        act.setCheckable(True)
+        self._group.addAction(act)
+        n = len(self._items)
+        act.triggered.connect(lambda _c=False, i=n: self.setCurrentIndex(i))
+        self._items.append((label, data))
+        if self._index < 0:
+            self.setCurrentIndex(0)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self._index
+
+    def currentData(self) -> Any:  # noqa: N802
+        return self._items[self._index][1] if 0 <= self._index < len(self._items) else None
+
+    def currentText(self) -> str:  # noqa: N802
+        return self._items[self._index][0] if 0 <= self._index < len(self._items) else ""
+
+    def findData(self, data: Any) -> int:  # noqa: N802
+        return next((i for i, (_l, d) in enumerate(self._items) if d == data), -1)
+
+    def setCurrentIndex(self, i: int) -> None:  # noqa: N802
+        if not 0 <= i < len(self._items):
+            return
+        changed = i != self._index
+        self._index = i
+        self._menu.actions()[i].setChecked(True)
+        self.setChecked(i != 0)
+        self._update_tip()
+        if changed and not self.signalsBlocked():
+            self.currentIndexChanged.emit(i)
+
+    def setToolTip(self, tip: str) -> None:  # noqa: N802
+        self._tip = tip
+        self._update_tip()
+
+    def _update_tip(self) -> None:
+        super().setToolTip(f"{self.caption}: {self.currentText()}" + (f"\n{self._tip}" if self._tip else ""))
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        self.setChecked(self._index != 0)  # a click opens the menu; it must not flip the lit state
+        super().mousePressEvent(e)
+        self.setChecked(self._index != 0)
 
 
 class IconLabel(QLabel):
@@ -7042,6 +7101,8 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
         m_file = mb.addMenu("&File")
         self._act(m_file, "Import Rolls…", self.import_roll, "Ctrl+O")
+        self.reopen_action = self._act(m_file, "Reopen Last Session", self.restore_session)
+        self.reopen_action.setEnabled(False)
         self._act(m_file, "New Job…  (several rolls on one sheet)", self.new_job, "Ctrl+J")
         self._act(m_file, "Open Job…", self.open_job_dialog)
         self.recent_menu = m_file.addMenu("Open Recent")
@@ -7221,18 +7282,14 @@ class MainWindow(QMainWindow):
         tb.addAction(self.print_action)
         tb.addSeparator()
         self.icon_labels: list[IconLabel] = []
-        self.icon_labels.append(IconLabel(" View ", "adw:document-print-preview", "View: Full screen or a print size"))
-        tb.addWidget(self.icon_labels[-1])
-        self.view_combo = QComboBox()
+        self.view_combo = MenuCombo("adw:document-print-preview", "View")
         for key, label in VIEW_MODES:
             self.view_combo.addItem(label, key)
         self.view_combo.setToolTip("Full screen fills the window (columns are set in Settings).\n"
                                    "Print sizes show the contact sheet exactly as it prints on that paper.")
         self.view_combo.currentIndexChanged.connect(lambda _i: self.set_view(self.view_combo.currentData()))
         tb.addWidget(self.view_combo)
-        self.icon_labels.append(IconLabel(" Show ", "tool:filter", "Show: which frames are on the sheet"))
-        tb.addWidget(self.icon_labels[-1])
-        self.filter_combo = QComboBox()
+        self.filter_combo = MenuCombo("tool:filter", "Show")
         for key, label in FILTERS:
             self.filter_combo.addItem(label, key)
         self.filter_combo.setToolTip("Show only some frames (printing follows this too)")
@@ -7251,7 +7308,7 @@ class MainWindow(QMainWindow):
         self.size_slider.setRange(25, int(BRUSH_MAX * 100))
         self.size_slider.detents = BRUSH_DETENTS
         self.size_slider.setValue(100)
-        self.size_slider.setFixedWidth(220)
+        self.size_slider.setFixedWidth(120)
         self.size_slider.setToolTip("Mark / brush size  ( [ smaller   ] larger )")
         self.size_slider.valueChanged.connect(lambda v: self._apply_brush(size=v / 100.0))
         bb.addWidget(self.size_slider)
@@ -7292,10 +7349,10 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _c=False, n=name: self._canvas_call(n))
             bb.addAction(act)
         bb.addSeparator()
-        self.round_caption = QLabel(" Round ")
+        self.round_caption = QLabel("")
         self.round_caption.setToolTip("Star rounds: review the N-star photos, press K on the keepers\n"
                                       "(they go up one star), then Next Round. Click the lit star again to stop.")
-        bb.addWidget(self.round_caption)
+
         self.round_actions: dict[int, QAction] = {}
         rgroup = QActionGroup(self)
         rgroup.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
@@ -7320,15 +7377,13 @@ class MainWindow(QMainWindow):
             self.next_round_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.round_label = QLabel("")
         self.round_label.setStyleSheet("color:#ccc; padding: 0 8px;")
-        bb.addWidget(self.round_label)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        spacer.setStyleSheet("background: transparent;")
-        bb.addWidget(spacer)
+        # The round counter and sync controls live in the status bar, so both toolbars fit a small screen.
+        sb = self.statusBar()
+        sb.addPermanentWidget(self.round_label)
         self._last_sync = ""
         self.sync_label = QLabel("Nothing to sync")
         self.sync_label.setStyleSheet("color:#999; padding: 0 8px;")
-        bb.addWidget(self.sync_label)
+        sb.addPermanentWidget(self.sync_label)
         self.sync_mode_combo = QComboBox()
         for key, label in SYNC_MODES:
             self.sync_mode_combo.addItem(label, key)
@@ -7336,7 +7391,7 @@ class MainWindow(QMainWindow):
                                          "Sync on close: when a roll or ProofMark closes\n"
                                          "Manual only: when you press Sync Data")
         self.sync_mode_combo.currentIndexChanged.connect(lambda _i: self.set_sync_mode(self.sync_mode_combo.currentData()))
-        bb.addWidget(self.sync_mode_combo)
+        sb.addPermanentWidget(self.sync_mode_combo)
         self.sync_button = QPushButton("Sync Data")
         _sync_ic = tool_icon("adw:view-refresh")
         if _sync_ic is not None:
@@ -7345,7 +7400,7 @@ class MainWindow(QMainWindow):
         self.sync_button.setToolTip("Sync marks, ratings, tags and metadata to the sidecars RapidRAW and other\n"
                                     "workflow apps read, for every frame in every open roll  (Ctrl+S)")
         self.sync_button.clicked.connect(self.sync_all)
-        bb.addWidget(self.sync_button)
+        sb.addPermanentWidget(self.sync_button)
 
         # Compact-menu mode: every menu collapses into one ☰ button at the start of the toolbar
         self.burger = QMenu(self)
@@ -8233,6 +8288,8 @@ class MainWindow(QMainWindow):
             bar.setToolButtonStyle(style)
         for lbl in self.icon_labels:
             lbl.set_icon_mode(style != Qt.ToolButtonTextOnly)
+        if isinstance(getattr(self, "next_round_button", None), QToolButton):
+            self.next_round_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)  # always says what it does
         compact = self.cfg.setting("menu_mode") == "compact"
         self.menuBar().setVisible(not compact)
         self.menu_button_action.setVisible(compact)

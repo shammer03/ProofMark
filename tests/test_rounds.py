@@ -260,6 +260,19 @@ class StartingRoundsTest(unittest.TestCase):
 
 
 class WelcomeTest(unittest.TestCase):
+    def test_toolbars_fit_a_1280_wide_window(self) -> None:
+        win = pm.MainWindow(pm.ConfigStore())
+        win.cfg.set_setting("menu_mode", "compact")
+        win.apply_settings()
+        win.resize(1280, 690)
+        win.show()
+        pump(100)
+        for bar in (win.tool_bar, win.brush_bar):
+            ext = [w for w in bar.findChildren(pm.QToolButton) if w.objectName() == "qt_toolbar_ext_button"]
+            self.assertFalse(any(w.isVisible() for w in ext), f"{bar.windowTitle()} toolbar overflows")
+        win.close()
+        win.deleteLater()
+
     def test_new_job_button_sits_under_import_and_matches_it(self) -> None:
         win = pm.MainWindow(pm.ConfigStore())
         w = win.welcome
