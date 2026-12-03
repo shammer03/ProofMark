@@ -61,9 +61,7 @@ class RoundTest(unittest.TestCase):
         self.c.keep_frame()
         self.win._update_round_ui()
         self.assertIn("1 not looked at yet", self.win.round_label.text())
-        self.win.next_round_action.trigger()  # not ready: takes you to the photo you haven't seen
-        self.assertEqual(self.c.round, 1)
-        self.assertEqual(self.c.selected, 5)
+        self.assertEqual(self.c.round, 1, "never moves on by itself")
         self.look_at(5)
         self.win._update_round_ui()
         self.assertIn("click Next Round", self.win.round_label.text())
@@ -73,6 +71,13 @@ class RoundTest(unittest.TestCase):
         self.assertEqual(self.c.round, 2)
         self.c._refresh_order()
         self.assertEqual(self.c.order, [0])
+
+    def test_next_round_works_whenever_you_click_it(self) -> None:
+        self.win.set_round(1)
+        self.c.hover_index = 0
+        self.c.keep_frame()  # nothing looked at in this session: your call still goes through
+        self.win.next_round_action.trigger()
+        self.assertEqual(self.c.round, 2)
 
     def test_a_quick_pass_over_a_frame_is_not_a_review(self) -> None:
         self.win.set_round(1)

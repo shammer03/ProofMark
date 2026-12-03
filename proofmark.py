@@ -7515,18 +7515,9 @@ class MainWindow(QMainWindow):
         if c.round >= 5:
             self.statusBar().showMessage("Round 5 is the final round: these are the client's photos", 6000)
             return
-        if not c.round_complete:
-            left = c.round_stats()["to_review"]
-            i = c.next_unreviewed()
-            if i >= 0:
-                self.statusBar().showMessage(
-                    f"{left} photo(s) not looked at yet (amber dot). Here's the next: {c.roll.label(i)}  "
-                    f"{c.frames[i].name}. Rest on a photo for half a second and it counts.", 8000)
-            c.setFocus()
-            self._update_round_ui()
-            return
-        c.start_round(c.round + 1)
+        c.start_round(c.round + 1)  # your call: it moves on whenever you click, never by itself
         c.setFocus()
+        self._update_round_ui()
 
     def _update_round_ui(self) -> None:
         if not hasattr(self, "round_actions"):
@@ -7561,10 +7552,8 @@ class MainWindow(QMainWindow):
                 self.round_label.setStyleSheet(f"color:#000; background:{C_AMBER.name()}; padding: 0 8px; font-weight:bold;")
             self.next_round_action.setEnabled(level < 5)
             self.next_round_action.setToolTip(
-                f"Next Round: review the {level + 1} ★ photos" if ready else
                 "Round 5 is the final round" if level >= 5 else
-                f"{st['to_review']} photo(s) still to look at — click to go to the next one.\n"
-                "Next Round moves on once every photo has been looked at.")
+                f"Next Round: review the {level + 1} ★ photos (moves on when you click, never by itself)")
         btn = getattr(self, "next_round_button", None)
         if btn is not None:
             ready_now = bool(c is not None and c.rounds_on and c.round_complete and c.round < 5)
