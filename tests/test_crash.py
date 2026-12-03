@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import faulthandler
+import json
+import tempfile
+from pathlib import Path
 import subprocess
 import sys
 import unittest
 from unittest import mock
 
-from support import SANDBOX, ROOT, pm, pump
+from support import SANDBOX, ROOT, make_roll, pm, pump
 from PySide6.QtWidgets import QMessageBox
 
 
@@ -100,28 +103,56 @@ class CrashLogTest(unittest.TestCase):
 
 
 class SafeStartTest(unittest.TestCase):
-    def ask(self, crashed: bool) -> tuple[str, object]:
-        pm.atomic_write_json(pm.SESSION_FILE, {"rolls": [{"folder": "/nonexistent"}]})
+    """The last session waits behind a start-page button: no pop-up, and nothing reopens by itself."""
+
+    def start(self, crashed: bool) -> "pm.MainWindow":
+        self.roll = make_roll(Path(tempfile.mkdtemp()) / "roll", count=2, extras=False)
+        pm.atomic_write_json(pm.SESSION_FILE, {"rolls": [{"folder": str(self.roll)}]})
         win = pm.MainWindow(pm.ConfigStore())
         win.last_run_crashed = crashed
         asked = []
-        with mock.patch.object(QMessageBox, "question",
-                               lambda *a: asked.append((a[2], a[4])) or QMessageBox.No):
+        with mock.patch.object(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.No):
             win.offer_session_restore()
+        self.assertEqual(asked, [], "no pop-up at start")
+        self.addCleanup(lambda: (win.close(), win.deleteLater(), pump(20)))
+        return win
+
+    def test_normal_start_shows_the_button_and_opens_nothing(self) -> None:
+        win = self.start(False)
+        self.assertFalse(win.welcome.session_btn.isHidden())
+        self.assertEqual(win.welcome.session_btn.objectName(), win.welcome.import_btn.objectName())
+        self.assertTrue(win.welcome.session_note.isHidden())
+        self.assertEqual(win.pages(), [])
+
+    def test_after_a_crash_the_button_warns(self) -> None:
+        win = self.start(True)
+        self.assertFalse(win.welcome.session_btn.isHidden())
+        self.assertIn("closed unexpectedly", win.welcome.session_note.text())
+        self.assertEqual(win.pages(), [])
+
+    def test_the_button_reopens_the_session(self) -> None:
+        win = self.start(False)
+        win.welcome.session_btn.click()
+        self.assertEqual([p.roll.folder for p in win.pages()], [self.roll])
+        self.assertTrue(win.welcome.session_btn.isHidden())
+
+    def test_waiting_session_is_kept_until_something_else_opens(self) -> None:
+        win = self.start(False)
+        win.save_session()  # autosave while you're on the start page
+        self.assertEqual(json.loads(pm.SESSION_FILE.read_text())["rolls"][0]["folder"], str(self.roll))
+        other = make_roll(Path(tempfile.mkdtemp()) / "other", count=1, extras=False)
+        win.open_roll(other)
+        self.assertTrue(win.welcome.session_btn.isHidden())
+        win.save_session()
+        self.assertEqual(json.loads(pm.SESSION_FILE.read_text())["rolls"][0]["folder"], str(other))
+
+    def test_no_session_no_button(self) -> None:
+        pm.SESSION_FILE.unlink(missing_ok=True)
+        win = pm.MainWindow(pm.ConfigStore())
+        win.offer_session_restore()
+        self.assertTrue(win.welcome.session_btn.isHidden())
         win.close()
         win.deleteLater()
-        pump(20)
-        return asked[0]
-
-    def test_normal_start_offers_to_reopen(self) -> None:
-        text, default = self.ask(False)
-        self.assertNotIn("unexpectedly", text)
-        self.assertEqual(default, QMessageBox.Yes)
-
-    def test_after_a_crash_the_default_is_not_to_reopen(self) -> None:
-        text, default = self.ask(True)
-        self.assertIn("closed unexpectedly", text)
-        self.assertEqual(default, QMessageBox.No)
 
 
 class StartupCheckTest(unittest.TestCase):

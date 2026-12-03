@@ -2979,8 +2979,20 @@ class WelcomePage(QWidget):
             self.job_btn.setIcon(ic.pixmap(QSize(24, 24), QIcon.Normal, QIcon.On))
             self.job_btn.setIconSize(QSize(24, 24))
         self.job_btn.clicked.connect(win.new_job)
-        self.import_btn.setMinimumWidth(260)
-        self.job_btn.setMinimumWidth(260)
+        self.session_btn = QPushButton("  Reopen Last Session")
+        self.session_btn.setObjectName("welcomeImport")
+        ic = tool_icon("adw:document-open-recent")
+        if ic is not None:
+            self.session_btn.setIcon(ic.pixmap(QSize(24, 24), QIcon.Normal, QIcon.On))
+            self.session_btn.setIconSize(QSize(24, 24))
+        self.session_btn.clicked.connect(win.restore_session)
+        self.session_btn.hide()
+        self.session_note = QLabel("")
+        self.session_note.setAlignment(Qt.AlignCenter)
+        self.session_note.setStyleSheet("color:#E5484D;")
+        self.session_note.hide()
+        for b in (self.import_btn, self.job_btn, self.session_btn):
+            b.setMinimumWidth(320)
         hint = QLabel("Pick one or more roll folders (Ctrl / Shift for several), or drop folders anywhere on this window")
         hint.setAlignment(Qt.AlignCenter)
         hint.setStyleSheet("color:#888;")
@@ -2990,6 +3002,8 @@ class WelcomePage(QWidget):
         buttons.setSpacing(12)
         buttons.addWidget(self.import_btn)
         buttons.addWidget(self.job_btn)
+        buttons.addWidget(self.session_btn)
+        buttons.addWidget(self.session_note)
         row.addLayout(buttons)
         row.addStretch(1)
         self.recent_title = QLabel("Recent rolls and jobs")
@@ -3009,6 +3023,14 @@ class WelcomePage(QWidget):
         lay.addWidget(self.recent_title)
         lay.addLayout(recent_row)
         lay.addStretch(3)
+
+    def show_session(self, names: list[str], crashed: bool) -> None:
+        """Reopen Last Session appears only when there is one; after a crash it says so."""
+        self.session_btn.setVisible(bool(names))
+        self.session_btn.setToolTip("Reopens:\n" + "\n".join(names) if names else "")
+        self.session_note.setText("ProofMark closed unexpectedly last time — reopen only if those rolls weren't the cause"
+                                  if names and crashed else "")
+        self.session_note.setVisible(bool(names and crashed))
 
     def refresh(self) -> None:
         while self.recent_box.count():
@@ -7812,6 +7834,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot open job", f"{folder}\n\n{exc}")
             return None
         self._wire_page(page)
+        self._session_superseded()
         page.canvas.brush_size = self.brush_size
         page.canvas.brush_color = self.brush_color
         page.canvas.brush_style = self.brush_style
@@ -7855,6 +7878,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot open roll", f"{folder}\n\n{exc}")
             return None
         self._wire_page(page)
+        self._session_superseded()
         page.canvas.brush_size = self.brush_size
         page.canvas.brush_color = self.brush_color
         page.canvas.brush_style = self.brush_style
@@ -7999,6 +8023,8 @@ class MainWindow(QMainWindow):
 
     # ── session persistence ────────────────────────────────────────────────
     def save_session(self) -> None:
+        if getattr(self, "_pending_session", None) and not self.pages():
+            return  # the last session is still waiting behind the start page's button: keep it
         state = {"version": 1, "current_tab": self.tabs.currentIndex(), "tool": self.tool,
                  "view": self.view, "filter": self.filter_combo.currentData(), "brush_size": self.brush_size,
                  "brush_color": self.brush_color, "brush_style": self.brush_style, "rolls": [p.to_session() for p in self.pages()]}
@@ -8013,19 +8039,42 @@ class MainWindow(QMainWindow):
             self.save_session()
 
     def offer_session_restore(self) -> None:
+        """
+        The last session waits behind a Reopen Last Session button on the start page (no pop-up).
+        Nothing reopens by itself, so after a crash you are never walked back into what crashed it.
+        """
         try:
             state = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
-            rolls = state.get("rolls", [])
+            rolls = state.get("rolls", []) if isinstance(state, dict) else []
         except (OSError, ValueError):
             rolls, state = [], {}
-        if self.last_run_crashed:  # don't walk straight back into whatever crashed it
-            text = ("ProofMark closed unexpectedly last time.\n\nReopen the previous contact sheet session? "
-                    "Choose No if it closed while those rolls were open.")
-            default = QMessageBox.No
-        else:
-            text, default = "Reopen previous contact sheet session?", QMessageBox.Yes
-        if rolls and QMessageBox.question(self, "Restore session", text,
-                                          QMessageBox.Yes | QMessageBox.No, default) == QMessageBox.Yes:
+        names = []
+        for r in rolls:
+            target = Path(r.get("job") or r.get("folder") or "")
+            if target.is_dir():
+                names.append(("Job: " if r.get("job") else "") + target.name)
+        self._pending_session = state if names else None
+        self.welcome.show_session(names, self.last_run_crashed)
+        self._session_ready = True
+        self._session_dirty = False
+        self._after_start()
+
+    def _session_superseded(self) -> None:
+        """You opened something else instead: from now on this is the session ProofMark remembers."""
+        if not getattr(self, "_restoring", False) and getattr(self, "_pending_session", None):
+            self._pending_session = None
+            self.welcome.show_session([], False)
+
+    def restore_session(self) -> None:
+        """Reopen the rolls and jobs that were open last time (the start page's Reopen Last Session)."""
+        state = getattr(self, "_pending_session", None)
+        if not state:
+            return
+        self._pending_session = None
+        self.welcome.show_session([], False)
+        rolls = state.get("rolls", [])
+        self._restoring = True
+        try:
             self.set_view(str(state.get("view", "full")))
             self.filter_combo.setCurrentIndex(max(0, self.filter_combo.findData(state.get("filter", "all"))))
             self._apply_brush(float(state.get("brush_size", 1.0)), style=str(state.get("brush_style", DEFAULT_PEN)))
@@ -8044,8 +8093,11 @@ class MainWindow(QMainWindow):
             cur = int(state.get("current_tab", 0))
             if 0 <= cur < self.tabs.count():
                 self.tabs.setCurrentIndex(cur)
-        self._session_ready = True
+        finally:
+            self._restoring = False
         self._session_dirty = False
+
+    def _after_start(self) -> None:
         prev = self.cfg.data.get("last_seen_version")
         if prev and prev != APP_VERSION:
             self.statusBar().showMessage(f"Updated to v{APP_VERSION} (build {BUILD_NUMBER}) — see Help ▸ Version History", 12000)

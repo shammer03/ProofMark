@@ -163,6 +163,7 @@ class JobTest(unittest.TestCase):
         self.win.close_tab(self.win.tabs.indexOf(page))
         self.win.close_tab(self.win.tabs.indexOf(self.d.page))
         self.win.offer_session_restore()
+        self.win.restore_session()
         self.d.wait_loaded(self.win.pages()[-1])
         self.assertEqual([type(p).__name__ for p in self.win.pages()], ["RollPage", "JobPage"])
         job = self.win.pages()[1]
