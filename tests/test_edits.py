@@ -124,7 +124,16 @@ class KeepToggleTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.d.close()
 
+    def test_k_in_first_look_stars_and_unstars(self) -> None:
+        self.assertTrue(self.c.rounds_on)
+        self.assertEqual(self.c.round, 0)
+        self.c.keep_frame()
+        self.assertEqual(self.c.frames[0].rating, 1)
+        self.c.keep_frame()
+        self.assertEqual(self.c.frames[0].rating, 0)
+
     def test_k_toggles_outside_a_round(self) -> None:
+        self.c.stop_rounds()
         self.c.frames[0].user_rating = 2
         self.c.keep_frame()
         self.assertEqual(self.c.frames[0].rating, 3)
@@ -134,6 +143,7 @@ class KeepToggleTest(unittest.TestCase):
         self.assertEqual(self.c.frames[0].rating, 3)
 
     def test_k_after_rating_by_number_starts_from_there(self) -> None:
+        self.c.stop_rounds()
         self.c.keep_frame()
         self.assertEqual(self.c.frames[0].rating, 1)
         self.c.set_rating(4)

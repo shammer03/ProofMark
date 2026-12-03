@@ -4710,7 +4710,8 @@ class ContactSheetCanvas(QAbstractScrollArea):
         self._press: Optional[dict[str, Any]] = None  # a press waiting to be a click (zoom) or a drag (draw)
         self._pix_cache: "OrderedDict[tuple[Path, int], QPixmap]" = OrderedDict()
         # Star rounds: review every N-star frame, keep the best by raising them to N+1, then the next round.
-        self.round = 0                      # 0 = no round, else the star level being reviewed
+        self.round = 0                      # star level being reviewed; 0 = First look (every photo)
+        self.rounds_on = False              # set by _restore_round: on by itself, unless you switched it off
         self.round_members: set[int] = set()  # frames in this round (fixed when it starts: nothing vanishes)
         self.reviewed: set[int] = set()     # frames you have looked at in this round
         self._dwell: dict[int, int] = {}    # ticks the mouse / loupe / compare has rested on a frame
@@ -4935,7 +4936,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
 
     def _refresh_order(self) -> None:
         hidden = self.roll.hidden
-        if self.round:
+        if self.rounds_on:
             self.order = [i for i in self.roll.order if i in self.round_members and i not in hidden]
         elif self.filter == "hidden":
             self.order = [i for i in self.roll.order if i in hidden]
@@ -5027,49 +5028,77 @@ class ContactSheetCanvas(QAbstractScrollArea):
     group_similar = toggle_group
 
     # ── star rounds ────────────────────────────────────────────────────────
-    def start_round(self, level: int) -> None:
-        """Review the frames rated `level` or better (0 stops rounds). Kept frames stay on the sheet, dimmed."""
+    def auto_level(self) -> int:
+        """The round a sheet is in by itself: the lowest star level on it, or First look (0) with no stars."""
+        rated = [fr.rating for fr in self.frames if fr.rating >= 1]
+        return min(rated) if rated else 0
+
+    def round_name(self, level: Optional[int] = None) -> str:
+        level = self.round if level is None else level
+        return "First look" if level == 0 else f"Round {level}"
+
+    def start_round(self, level: int, save: bool = True, quiet: bool = False) -> None:
+        """
+        Review the frames rated `level` or better (0 = First look: every photo). Kept frames stay on the
+        sheet, dimmed. A sheet is always in a round unless you switch rounds off (stop_rounds).
+        """
         level = max(0, min(5, int(level)))
-        self.round = level
+        self.round, self.rounds_on = level, True
         if level:
             self.round_members = {i for i, fr in enumerate(self.frames) if fr.rating >= level}
-            self.reviewed = set()
-            self.roll.round_state = {"level": level, "members": [self.roll.key(i) for i in sorted(self.round_members)],
-                                     "reviewed": []}
-            self.status.emit(f"Round {level}: {len(self.round_members)} photo(s) rated {level} ★ or better. "
-                             f"K keeps a photo (raises it to {min(5, level + 1)} ★)")
-            self._review_timer.start()
         else:
-            self.round_members, self.reviewed = set(), set()
-            self.roll.round_state = {}
-            self._review_timer.stop()
+            self.round_members = set(range(len(self.frames)))
+        self.reviewed = set()
+        self.roll.round_state = {"level": level, "members": [self.roll.key(i) for i in sorted(self.round_members)],
+                                 "reviewed": []}
+        if not quiet:
+            self.status.emit(f"{self.round_name()}: {len(self.round_members)} photo(s)"
+                             + (f" rated {level} ★ or better" if level else "")
+                             + f". K keeps a photo (raises it to {min(5, level + 1)} ★)")
+        self._review_timer.start()
         self._dwell = {}
-        self.roll.save_info()
+        if save:
+            self.roll.save_info()
         self.verticalScrollBar().setValue(0)
         self._update_scrollbar()
         self.roundChanged.emit()
         self.viewport().update()
 
+    def stop_rounds(self) -> None:
+        """Show every frame again (e.g. to print the whole roll). Stays off for this sheet until a star is clicked."""
+        self.rounds_on = False
+        self.round_members, self.reviewed = set(), set()
+        self.roll.round_state = {"off": True}
+        self._review_timer.stop()
+        self._dwell = {}
+        self.roll.save_info()
+        self._update_scrollbar()
+        self.roundChanged.emit()
+        self.viewport().update()
+
     def _restore_round(self) -> None:
-        rd = self.roll.round_state
-        level = int(rd.get("level") or 0) if rd else 0
-        if not 1 <= level <= 5:
+        """The saved round, else the one the stars say (nothing is written until you review something)."""
+        rd = self.roll.round_state or {}
+        if rd.get("off"):
             return
-        idx = {self.roll.key(i): i for i in range(len(self.frames))}
-        self.round = level
-        self.round_members = {idx[k] for k in rd.get("members") or [] if k in idx}
-        self.reviewed = {idx[k] for k in rd.get("reviewed") or [] if k in idx} & self.round_members
-        self._review_timer.start()
+        if rd.get("members") is not None and isinstance(rd.get("level"), int) and 0 <= rd["level"] <= 5:
+            idx = {self.roll.key(i): i for i in range(len(self.frames))}
+            self.round, self.rounds_on = rd["level"], True
+            self.round_members = {idx[k] for k in rd.get("members") or [] if k in idx}
+            self.reviewed = {idx[k] for k in rd.get("reviewed") or [] if k in idx} & self.round_members
+            self._review_timer.start()
+            return
+        self.start_round(self.auto_level(), save=False, quiet=True)
 
     def _save_round(self) -> None:
-        if self.round:
+        if self.rounds_on:
             self.roll.round_state = {"level": self.round,
                                      "members": [self.roll.key(i) for i in sorted(self.round_members)],
                                      "reviewed": [self.roll.key(i) for i in sorted(self.reviewed)]}
             self.roll.save_info()
 
     def _mark_reviewed(self, idx: int) -> None:
-        if self.round and idx in self.round_members and idx not in self.reviewed:
+        if self.rounds_on and idx in self.round_members and idx not in self.reviewed:
             self.reviewed.add(idx)
             self._round_save.start()
             self.roundChanged.emit()
@@ -5077,7 +5106,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
 
     def _review_tick(self) -> None:
         """A frame you rest on for about half a second (hover, loupe, compare or arrow keys) counts as reviewed."""
-        if not self.round or not self.isVisible():
+        if not self.rounds_on or not self.isVisible():
             return
         looked = set()
         if 0 <= self.hover_index < len(self.frames):
@@ -5101,8 +5130,8 @@ class ContactSheetCanvas(QAbstractScrollArea):
 
     @property
     def round_complete(self) -> bool:
-        st = self.round_stats() if self.round else {}
-        return bool(self.round and st["photos"] and not st["to_review"])
+        st = self.round_stats() if self.rounds_on else {}
+        return bool(self.rounds_on and st["photos"] and not st["to_review"])
 
     def keep_frame(self) -> None:
         """K: keep the photo for the next round (one star more). Again takes it back."""
@@ -5114,7 +5143,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
             self.status.emit(f"Frame {self.roll.label(idx)} is rejected — Shift+X un-rejects it first")
             return
         rating = max(0, fr.rating)
-        if self.round:
+        if self.rounds_on:
             if self.round >= 5:
                 self.status.emit("Round 5 is the final round: these are the client's photos")
                 return
@@ -5647,7 +5676,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
         p.setClipRect(cell)
         p.fillRect(cell, C_FILM)
         p.fillRect(slot, QColor("#0D0D0D"))
-        kept = bool(self.round) and fr.rating > self.round
+        kept = self.rounds_on and fr.rating > self.round
         if fr.thumb is not None:
             p.setOpacity(0.5 if fr.rejected else 0.55 if kept else 1.0)
             p.drawPixmap(img, fr.thumb, QRectF(fr.thumb.rect()))
@@ -5656,7 +5685,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
             p.setPen(QColor("#555555"))
             p.drawText(slot, Qt.AlignCenter, "can't open" if fr.error else "loading…")
         paint_frame_badges(p, slot, img, fr)
-        if self.round:
+        if self.rounds_on:
             self._paint_round_badge(p, img, kept, i in self.reviewed)
         if self.showing_edit(fr):
             self._paint_edit_badge(p, img, fr.edit_source)
@@ -7402,7 +7431,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Import a roll first.", 4000)
             self._update_round_ui()
             return
-        page.canvas.start_round(0 if page.canvas.round == level else level)
+        c = page.canvas
+        if c.rounds_on and c.round == level:
+            c.stop_rounds()  # the lit star again: every frame, e.g. to print the whole roll
+            self.statusBar().showMessage("Rounds off: every frame is on the sheet. Click a star to go back to a round.", 6000)
+        else:
+            c.start_round(level)
         page.canvas.setFocus()
         self.mark_dirty()
 
@@ -7415,9 +7449,8 @@ class MainWindow(QMainWindow):
         if page is None:
             return
         c = page.canvas
-        if not c.round:
-            rated = [fr.rating for fr in c.frames if fr.rating >= 1]
-            c.start_round(min(rated) if rated else 1)
+        if not c.rounds_on:
+            c.start_round(c.auto_level())
             c.setFocus()
             self._update_round_ui()
             return
@@ -7432,32 +7465,30 @@ class MainWindow(QMainWindow):
             return
         page = self.current_page()
         c = page.canvas if page is not None else None
-        level = c.round if c is not None else 0
+        on = c is not None and c.rounds_on
+        level = c.round if on else -1
         for n, act in self.round_actions.items():
             act.setChecked(n == level)
-        self.filter_combo.setEnabled(not level)
-        self.filter_combo.setToolTip("Show only some frames (printing follows this too)" if not level else
-                                     f"Round {level} decides what's on the sheet. Click the lit {level}★ to stop the round.")
+        self.filter_combo.setEnabled(not on)
+        self.filter_combo.setToolTip("Show only some frames (printing follows this too)" if not on else
+                                     "The round decides what's on the sheet. Click the lit star to see every frame.")
         self.round_label.setStyleSheet("color:#ccc; padding: 0 8px;")
         if c is None:
             self.round_label.setText("")
             self.next_round_action.setEnabled(False)
             self.next_round_action.setToolTip("Open a roll or job first")
-        elif not level:
-            rated = [fr.rating for fr in c.frames if fr.rating >= 1]
-            first = min(rated) if rated else 1
-            self.round_label.setText(f"No round running — click {first}★ (or ▶★) to start")
+        elif not on:
+            self.round_label.setText("Rounds off: every frame shown — click a star to go back")
             self.next_round_action.setEnabled(True)
-            self.next_round_action.setToolTip(f"Start Round {first}: review the {first} ★ photos.\n"
-                                              "ProofMark counts a photo as reviewed once you rest on it for half a second.")
+            self.next_round_action.setToolTip(f"Back to {c.round_name(c.auto_level())}")
         else:
             st = c.round_stats()
             pct = f" ({100 * st['kept'] // st['photos']}%)" if st["photos"] else ""
-            text = f"{st['photos']} photos · {st['kept']} kept{pct}"
+            text = f"{st['photos']} photos · {st['kept']} {'starred' if level == 0 else 'kept'}{pct}"
             ready = c.round_complete and level < 5
             text += (f" · {st['to_review']} to review" if st["to_review"] else
                      " · all reviewed — click Next Round ▶★" if ready else " · all reviewed")
-            self.round_label.setText(f"Round {level}: " + text)
+            self.round_label.setText(f"{c.round_name()}: " + text)
             if ready:
                 self.round_label.setStyleSheet(f"color:#000; background:{C_AMBER.name()}; padding: 0 8px; font-weight:bold;")
             self.next_round_action.setEnabled(ready)

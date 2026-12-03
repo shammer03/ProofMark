@@ -101,11 +101,13 @@ class RoundTest(unittest.TestCase):
         self.assertEqual(len(page.canvas.round_members), 6)
         self.assertEqual(page.canvas.reviewed, {0})
 
-    def test_clicking_the_lit_star_stops_the_round(self) -> None:
+    def test_clicking_the_lit_star_shows_every_frame(self) -> None:
         self.win.set_round(2)
         self.win.set_round(2)
-        self.assertEqual(self.c.round, 0)
+        self.assertFalse(self.c.rounds_on)
         self.assertTrue(self.win.filter_combo.isEnabled())
+        self.c._refresh_order()
+        self.assertEqual(len(self.c.order), 8)
 
     def test_round_frames_paint(self) -> None:
         self.win.set_round(1)
@@ -166,33 +168,68 @@ class GroupToggleTest(unittest.TestCase):
 
 
 class StartingRoundsTest(unittest.TestCase):
-    """Nothing is counted until a round runs, so starting one must be obvious."""
+    """A sheet is in a round by itself: the lowest star level on it, or First look with no stars."""
 
     def setUp(self) -> None:
         self.dir = make_roll(Path(tempfile.mkdtemp()) / "2026-071_Test", count=5, extras=False)
+
+    def open(self) -> None:
         self.d = SheetDriver(self.dir)
         self.c, self.win = self.d.canvas, self.d.win
-        for fr in self.c.frames:
-            fr.user_rating = 1
 
     def tearDown(self) -> None:
         self.d.close()
 
-    def test_without_a_round_the_bar_says_how_to_start(self) -> None:
+    def star_on_disk(self, ratings: dict[int, int]) -> None:
+        for n, r in ratings.items():
+            pm.atomic_write_json(pm.pm_sidecar_path(self.dir / f"img_{n:02d}.jpg"), {"marks": [], "user_rating": r})
+
+    def test_starred_sheet_opens_in_the_lowest_stars_round(self) -> None:
+        self.star_on_disk({1: 3, 2: 2, 4: 5})
+        self.open()
+        self.assertTrue(self.c.rounds_on)
+        self.assertEqual(self.c.round, 2)
         self.win._update_round_ui()
-        self.assertIn("No round running", self.win.round_label.text())
+        self.assertTrue(self.win.round_actions[2].isChecked())
+        self.assertIn("Round 2", self.win.round_label.text())
+        self.c._refresh_order()
+        self.assertEqual(len(self.c.order), 3)
+        self.assertFalse((self.dir / ".proofmark-roll.json").exists(), "opening alone writes nothing")
+
+    def test_unstarred_roll_opens_in_first_look_with_every_photo(self) -> None:
+        self.open()
+        self.assertEqual((self.c.rounds_on, self.c.round), (True, 0))
+        self.c._refresh_order()
+        self.assertEqual(len(self.c.order), 5)
+        self.win._update_round_ui()
+        self.assertIn("First look", self.win.round_label.text())
+        self.c.hover_index = 0
+        self.c.keep_frame()  # starring in the first pass
+        for i in range(5):
+            self.c.hover_index = i
+            for _ in range(3):
+                self.c._review_tick()
+        self.win._update_round_ui()
         self.assertTrue(self.win.next_round_action.isEnabled())
+        self.assertEqual(self.c.round, 0, "never moves on by itself")
         self.win.next_round_action.trigger()
         self.assertEqual(self.c.round, 1)
-        self.assertIn("Round 1", self.win.round_label.text())
 
-    def test_starts_at_the_lowest_star_level_on_the_sheet(self) -> None:
-        for fr in self.c.frames:
-            fr.user_rating = 3
-        self.win.next_round()
-        self.assertEqual(self.c.round, 3)
+    def test_rounds_off_is_remembered_until_a_star_is_clicked(self) -> None:
+        self.star_on_disk({1: 1})
+        self.open()
+        self.win.set_round(1)  # the lit star: off
+        self.assertFalse(self.c.rounds_on)
+        self.win.close_tab(self.win.tabs.indexOf(self.d.page))
+        page = self.win.open_roll(self.dir)
+        self.d.wait_loaded(page)
+        self.assertFalse(page.canvas.rounds_on)
+        self.win.set_round(1)
+        self.assertTrue(page.canvas.rounds_on)
 
     def test_enlarge_and_arrow_through_a_job_round(self) -> None:
+        self.star_on_disk({n: 1 for n in range(1, 6)})
+        self.open()
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
         jobs = self.dir.parent / "Jobs" / "Shoot"
@@ -202,8 +239,7 @@ class StartingRoundsTest(unittest.TestCase):
         self.d.wait_loaded(page)
         pump(150)
         c = page.canvas
-        self.win.next_round_action.trigger()  # Start Round 1
-        self.assertEqual(c.round, 1)
+        self.assertEqual((c.rounds_on, c.round), (True, 1), "a job of starred frames is in round 1 by itself")
         self.d.canvas, self.d.vp = c, c.viewport()
         self.d.click(self.d.point(c.order[0]))
         pump(700)
