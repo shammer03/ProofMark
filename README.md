@@ -29,6 +29,16 @@ a frame on Portra 400 with one on Portra 800 without switching tabs.
 - Frame ▸ Group Similar Shots puts look-alike frames side by side (Ctrl+Z undoes it).
 - Export Selects from a job puts the client's picks from every roll in one folder.
 
+## Star rounds and your RapidRAW edits
+- Toolbar 1★–5★ starts a round: review the photos at that star level and press **K** on the keepers
+  (one star more; K again takes it back). Kept photos dim with a green ▲, unseen ones carry an amber dot.
+  **Next Round** lights up once every photo has been looked at, and only moves on when you click it.
+- **Group Similar** (toolbar) puts look-alike shots side by side; press it again for the old order.
+- **Ctrl+R** opens a photo in RapidRAW. Stars you change there come back when you return to ProofMark.
+- View ▸ Show My RapidRAW Edits shows your edit instead of the plain scan: RapidRAW's own edited
+  preview (EDIT tag, needs `pip install --user blake3`), else a copy you exported (EXPORT tag,
+  View ▸ Exported Edits Folder…), else the scan. Only read, never written.
+
 ## Your files are never modified
 ProofMark is non-destructive, like RapidRAW. For `photo.jpg` it writes only sidecars next to it:
 

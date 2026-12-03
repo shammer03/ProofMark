@@ -520,6 +520,9 @@ class Frame:
         self.preview0: Optional[QImage] = None
         self.pos0: Optional[tuple[QImage, QImage]] = None  # thumb0 / preview0 as a positive
         self.pos_lut: Optional[list[int]] = None           # the levels that made them
+        self.edit0: Optional[tuple[QImage, QImage]] = None  # your RapidRAW edit (thumb, preview), when found
+        self.edit_path: Optional[Path] = None
+        self.edit_source = ""                               # "rapidraw" (its own preview) or "export"
 
     @property
     def rejected(self) -> bool:
@@ -1209,6 +1212,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "font_family": "", "font_size": 10, "ui_scale": 100, "accent": "#FFA726",
     "menu_mode": "top", "toolbar_area": "top", "rebate_scale": 100,
     "default_columns": 6, "hover_loupe": True,
+    "show_edits": True, "edits_folder": "",
     "autosave_secs": 4, "sync_mode": "auto", "sync_delay": 2, "rapidraw_exif": True, "xmp_sync": True,
     "star_ratings": dict(DEFAULT_STAR_RATINGS), "brush_color": DEFAULT_BRUSH_COLOR, "print_marks": False, "tray_icon": True,
     "sideways_verticals": True, "number_style": "edge", "number_start": 1,
@@ -3578,6 +3582,180 @@ def logs_errors(run: Callable[[Any], None]) -> Callable[[Any], None]:
     return wrapper
 
 
+# ── your RapidRAW edits on the sheet ────────────────────────────────────────
+# RapidRAW keeps a 1280 px preview of every photo it has shown, with your edits applied, in its cache.
+# Its file name is a BLAKE3 hash of the photo's path, the photo's modification time, the edit settings
+# and RapidRAW's render settings (RapidRAW src-tauri/src/library/thumbnails.rs). If RapidRAW ever names
+# them differently nothing breaks: ProofMark falls back to an exported JPEG, then to the scan itself.
+try:
+    import blake3 as _blake3  # pip install --user blake3
+except ImportError:
+    _blake3 = None
+
+_XDG_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+_XDG_DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+RR_THUMBS = _XDG_CACHE / "io.github.CyberTimon.RapidRAW" / "thumbnails"
+RR_SETTINGS = _XDG_DATA / "io.github.CyberTimon.RapidRAW" / "settings.json"
+RR_ALPHA_EXTS = {".png", ".webp", ".tif", ".tiff", ".gif", ".bmp", ".tga", ".ico", ".dds", ".qoi", ".exr", ".avif"}
+EDIT_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+
+
+def _rust_f32(v: float) -> str:
+    """How Rust prints an f32 with {:?}: the shortest decimal that reads back as the same f32."""
+    import struct
+    x = struct.unpack("f", struct.pack("f", float(v)))[0]
+    for digits in range(1, 10):
+        text = f"{x:.{digits}g}"
+        if struct.unpack("f", struct.pack("f", float(text)))[0] == x:
+            return text if ("." in text or "e" in text) else text + ".0"
+    return repr(x)
+
+
+def rr_render_key(settings: dict[str, Any], is_raw: bool = False) -> str:
+    def tonemapper(raw: bool) -> str:
+        if not settings.get("tonemapperOverrideEnabled"):
+            return "None"
+        name = settings.get("defaultRawTonemapper" if raw else "defaultNonRawTonemapper") or ("agx" if raw else "basic")
+        return f"Some({1 if name == 'agx' else 0})"
+    exposure = (f"Some({_rust_f32(settings.get('baselineExposure', 0.7))})"
+                if settings.get("enableBaselineExposure", True) else "None")
+    keep = "true" if settings.get("compensateHighlightPreservation", True) else "false"
+    always = settings.get("alwaysDecodeRawThumbnails", False)
+    return (f"RenderOptions {{ tonemapper_override: {tonemapper(is_raw)}, non_raw_tonemapper_override: {tonemapper(False)}, "
+            f"baseline: BaselineOptions {{ baseline_exposure: {exposure}, compensate_highlight_preservation: {keep} }} }}"
+            + ("None" if always is None else f"Some({'true' if always else 'false'})"))
+
+
+def _serde_json(v: Any) -> str:
+    """serde_json::to_vec of a Value: compact, object keys sorted."""
+    if isinstance(v, dict):
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _serde_json(v[k]) for k in sorted(v)) + "}"
+    if isinstance(v, list):
+        return "[" + ",".join(_serde_json(x) for x in v) + "]"
+    if isinstance(v, float):
+        text = repr(v)
+        if "e" in text:
+            mant, exp = text.split("e")
+            text = f"{mant}e{int(exp)}"
+        return text
+    return json.dumps(v, ensure_ascii=False)
+
+
+def rapidraw_edits(image: Path) -> Optional[Any]:
+    """The edit settings RapidRAW saved for this photo, or None when it has none."""
+    try:
+        data = json.loads(rr_sidecar_path(image).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    adj = data.get("adjustments") if isinstance(data, dict) else None
+    if isinstance(adj, dict):
+        adj = {k: v for k, v in adj.items() if k != "rating"}
+        if not adj or set(adj) == {"baselineExposure"}:
+            return None
+    return adj or None
+
+
+def rapidraw_cached_preview(image: Path, settings: Optional[dict[str, Any]] = None) -> Optional[Path]:
+    """RapidRAW's own edited preview of this photo, if it has one for the current edits."""
+    if _blake3 is None:
+        return None
+    adj = rapidraw_edits(image)
+    if adj is None:
+        return None
+    if settings is None:
+        try:
+            settings = json.loads(RR_SETTINGS.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            settings = {}
+    try:
+        h = _blake3.blake3()
+        h.update(str(image).encode("utf-8"))
+        h.update(int(image.stat().st_mtime).to_bytes(8, "little"))
+        h.update(_serde_json(adj).encode("utf-8"))
+        h.update(rr_render_key(settings or {}, image.suffix.lower() in RAW_EXTS).encode("utf-8"))
+        if image.suffix.lower() in RR_ALPHA_EXTS:
+            h.update(b"checkerboard")
+    except OSError:
+        return None
+    found = RR_THUMBS / f"{h.hexdigest()}_medium.jpg"
+    return found if found.is_file() else None
+
+
+def exported_edits_index(folder: str) -> dict[str, Path]:
+    """Exported photos in `folder` (and below) by file name without extension, newest kept."""
+    index: dict[str, tuple[float, Path]] = {}
+    root = Path(folder).expanduser() if folder else None
+    if root is None or not root.is_dir():
+        return {}
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            f = Path(dirpath) / name
+            if f.suffix.lower() not in EDIT_EXTS:
+                continue
+            try:
+                mtime = f.stat().st_mtime
+            except OSError:
+                continue
+            stem = f.stem.lower()
+            if stem not in index or mtime > index[stem][0]:
+                index[stem] = (mtime, f)
+    return {k: v[1] for k, v in index.items()}
+
+
+def find_edit(image: Path, exports: dict[str, Path], settings: Optional[dict[str, Any]] = None) -> tuple[str, Optional[Path]]:
+    """Where your edit of this photo can be seen: RapidRAW's preview, else an export, else nowhere."""
+    cached = rapidraw_cached_preview(image, settings)
+    if cached is not None:
+        return "rapidraw", cached
+    exported = exports.get(image.stem.lower())
+    if exported is not None and exported.resolve() != image.resolve():
+        return "export", exported
+    return "", None
+
+
+class EditPreviewThread(QThread):
+    """Finds and decodes edited previews off the UI thread; only frames whose edit changed are sent."""
+
+    editReady = Signal(int, str, str, QImage, QImage)  # index, source, path ("" = no edit any more)
+
+    def __init__(self, items: list[tuple[int, Path, Optional[Path]]], exports_folder: str,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.items = items
+        self.exports_folder = exports_folder
+        self._abort = False
+
+    def stop(self) -> None:
+        self._abort = True
+
+    @logs_errors
+    def run(self) -> None:
+        exports = exported_edits_index(self.exports_folder)
+        try:
+            settings = json.loads(RR_SETTINGS.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            settings = {}
+        for idx, path, current in self.items:
+            if self._abort:
+                return
+            source, found = find_edit(path, exports, settings)
+            if found == current:
+                continue
+            if found is None:
+                self.editReady.emit(idx, "", "", QImage(), QImage())
+                continue
+            try:
+                img = Image.open(found)
+                img.draft("RGB", (PREVIEW_W, PREVIEW_H))
+                img = ImageOps.exif_transpose(img).convert("RGB")
+                img.thumbnail((PREVIEW_W, PREVIEW_H), Image.LANCZOS)
+                thumb = img.copy()
+                thumb.thumbnail((THUMB_W, THUMB_H), Image.LANCZOS)
+                self.editReady.emit(idx, source, str(found), _pil_to_qimage(thumb), _pil_to_qimage(img))
+            except Exception:  # an unreadable export is just not shown
+                continue
+
+
 class ImageLoaderThread(QThread):
     """Decodes thumbnails (450x320) and previews (1920x1440) off the UI thread."""
 
@@ -4536,6 +4714,8 @@ class ContactSheetCanvas(QAbstractScrollArea):
         self.round_members: set[int] = set()  # frames in this round (fixed when it starts: nothing vanishes)
         self.reviewed: set[int] = set()     # frames you have looked at in this round
         self._dwell: dict[int, int] = {}    # ticks the mouse / loupe / compare has rested on a frame
+        self._k_base: dict[int, int] = {}   # outside a round: the stars a photo had before K
+        self.show_edits = True              # your RapidRAW edits instead of the plain scan, where found
         self._review_timer = QTimer(self)
         self._review_timer.setInterval(300)
         self._review_timer.timeout.connect(self._review_tick)
@@ -4650,8 +4830,34 @@ class ContactSheetCanvas(QAbstractScrollArea):
             self._show_rotated(fr)
             self.viewport().update()
 
+    def on_edit_ready(self, idx: int, source: str, path: str, thumb: QImage, preview: QImage) -> None:
+        if 0 <= idx < len(self.frames):
+            fr = self.frames[idx]
+            fr.edit0 = (thumb, preview) if path else None
+            fr.edit_path = Path(path) if path else None
+            fr.edit_source = source
+            self._show_rotated(fr)
+            self.viewport().update()
+
+    def set_show_edits(self, on: bool) -> None:
+        if self.show_edits != on:
+            self.show_edits = on
+            for fr in self.frames:
+                self._show_rotated(fr)
+            self.viewport().update()
+
+    def showing_edit(self, fr: Frame) -> bool:
+        return self.show_edits and fr.edit0 is not None
+
     def _show_rotated(self, fr: Frame) -> None:
         """Display images for the frame's rotation (the file itself is never changed)."""
+        if self.showing_edit(fr):
+            thumb0, preview0 = fr.edit0  # type: ignore[misc]  # already a finished positive
+            t = QTransform().rotate(90 * fr.rotation)
+            fr.preview = preview0.transformed(t) if fr.rotation else preview0
+            fr.thumb = QPixmap.fromImage(thumb0.transformed(t) if fr.rotation else thumb0)
+            fr.aspect = max(0.05, fr.preview.width() / max(1, fr.preview.height()))
+            return
         if fr.thumb0 is None or fr.preview0 is None:
             return
         thumb0, preview0 = fr.thumb0, fr.preview0
@@ -4907,16 +5113,27 @@ class ContactSheetCanvas(QAbstractScrollArea):
         if fr.rejected:
             self.status.emit(f"Frame {self.roll.label(idx)} is rejected — Shift+X un-rejects it first")
             return
+        rating = max(0, fr.rating)
         if self.round:
             if self.round >= 5:
                 self.status.emit("Round 5 is the final round: these are the client's photos")
                 return
-            new = self.round if fr.rating > self.round else self.round + 1
-        else:
-            new = min(5, max(0, fr.rating) + 1)
+            if rating > self.round + 1:  # already further along than this round: leave it be
+                self.status.emit(f"Frame {self.roll.label(idx)} is already {rating} ★ — K leaves it as it is")
+                return
+            base = self.round
+        else:  # no round: K keeps from wherever the photo is, and K again takes that back
+            base = self._k_base.get(idx, rating)
+            if rating not in (base, base + 1):
+                base = rating
+        if base >= 5:
+            self.status.emit(f"Frame {self.roll.label(idx)} is already 5 ★")
+            return
+        undo = rating == base + 1
+        new = base if undo else base + 1
+        self._k_base[idx] = base
         self._set_frame_state(idx, new, fr.note)
-        word = "kept" if not self.round or new > self.round else "no longer kept"
-        self.status.emit(f"Frame {self.roll.label(idx)}: {new} ★ ({word})")
+        self.status.emit(f"Frame {self.roll.label(idx)}: {new} ★ " + ("(K again keeps it)" if undo else "(kept — K again undoes)"))
 
     def toggle_hidden(self) -> None:
         idx = self._target_frame()
@@ -5100,7 +5317,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
         return (i, self._image_rect(i)) if i >= 0 else None
 
     def _exposure(self, fr: Frame) -> dict[str, Any]:
-        key = (fr.path, fr.rotation)
+        key = (fr.path, fr.rotation, fr.preview.cacheKey())  # the scan and its edit differ
         info = self._expo.get(key)
         if info is None:
             QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -5441,6 +5658,8 @@ class ContactSheetCanvas(QAbstractScrollArea):
         paint_frame_badges(p, slot, img, fr)
         if self.round:
             self._paint_round_badge(p, img, kept, i in self.reviewed)
+        if self.showing_edit(fr):
+            self._paint_edit_badge(p, img, fr.edit_source)
         self._paint_rebate(p, i, cell)
         p.setPen(QPen(QColor("#1C1C1C"), 1))
         p.drawRect(cell.adjusted(0.5, 0.5, -0.5, -0.5))
@@ -5456,6 +5675,23 @@ class ContactSheetCanvas(QAbstractScrollArea):
         elif i == self.hover_index and not self.loupe_locked:
             p.setPen(QPen(C_AMBER_DIM, 1.5))
             p.drawRect(cell.adjusted(1, 1, -1, -1))
+        p.restore()
+
+    def _paint_edit_badge(self, p: QPainter, img: QRectF, source: str) -> None:
+        """Bottom left: EDIT (green) = RapidRAW's current edit, EXPORT (blue) = an exported copy."""
+        text = "EDIT" if source == "rapidraw" else "EXPORT"
+        font = QFont("DejaVu Sans")
+        font.setPixelSize(max(8, int(min(img.width(), img.height()) * 0.06)))
+        font.setBold(True)
+        fm = QFontMetrics(font)
+        box = QRectF(img.x() + 4, img.bottom() - fm.height() - 6, fm.horizontalAdvance(text) + 10, fm.height() + 2)
+        p.save()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#46A758") if source == "rapidraw" else QColor("#3E63DD"))
+        p.drawRoundedRect(box, 3, 3)
+        p.setFont(font)
+        p.setPen(QColor("#000000") if source == "rapidraw" else QColor("#FFFFFF"))
+        p.drawText(box, Qt.AlignCenter, text)
         p.restore()
 
     def _paint_round_badge(self, p: QPainter, img: QRectF, kept: bool, reviewed: bool) -> None:
@@ -5538,6 +5774,8 @@ class ContactSheetCanvas(QAbstractScrollArea):
                 label = f"[{tag}]  {self.roll.label(idx)}  {fr.name}"
                 if self.roll.caption(idx):
                     label += f"  ·  {self.roll.caption(idx)}"
+                if self.showing_edit(fr):
+                    label += "  ·  EDITED" if fr.edit_source == "rapidraw" else "  ·  EXPORTED EDIT"
             else:
                 p.setPen(QColor("#777777"))
                 p.drawText(box, Qt.AlignCenter, "Hover a frame in the grid below for [B]")
@@ -6056,6 +6294,8 @@ class RollPage(QWidget):
         self.loader.progress.connect(self._on_progress)
         self.loader.start()
         self._update_info(0, len(self.roll.frames))
+        self.canvas.show_edits = bool(cfg.setting("show_edits"))
+        self.refresh_edits()
 
     def _on_progress(self, done: int, total: int) -> None:
         self._update_info(done, total)
@@ -6133,6 +6373,16 @@ class RollPage(QWidget):
     @property
     def pending(self) -> int:
         return len(self._sync_dirty)
+
+    def refresh_edits(self) -> None:
+        """Look for your RapidRAW edits (again); only frames whose edit changed are reloaded."""
+        old = getattr(self, "edit_loader", None)
+        if old is not None and old.isRunning():
+            return
+        items = [(i, fr.path, fr.edit_path) for i, fr in enumerate(self.roll.frames)]
+        self.edit_loader = EditPreviewThread(items, str(self.cfg.setting("edits_folder") or ""), self)
+        self.edit_loader.editReady.connect(self.canvas.on_edit_ready)
+        self.edit_loader.start()
 
     def pull_rapidraw(self) -> int:
         """Take star ratings you changed in RapidRAW. A change here that hasn't synced yet is kept."""
@@ -6213,10 +6463,13 @@ class RollPage(QWidget):
         return len(new)
 
     def loading(self) -> bool:
-        return self.loader.isRunning() or any(x.isRunning() for x in self.extra_loaders)
+        edits = getattr(self, "edit_loader", None)
+        return (self.loader.isRunning() or any(x.isRunning() for x in self.extra_loaders)
+                or (edits is not None and edits.isRunning()))
 
     def shutdown(self) -> None:
-        for loader in [self.loader] + self.extra_loaders:
+        edits = getattr(self, "edit_loader", None)
+        for loader in [self.loader] + self.extra_loaders + ([edits] if edits is not None else []):
             loader.stop()
             loader.wait()  # stops after the current file; a QThread destroyed while running aborts the app
 
@@ -6504,6 +6757,8 @@ class JobPage(RollPage):
         self.loader.progress.connect(self._on_progress)
         self.loader.start()
         self._update_info(0, len(self.roll.frames))
+        self.canvas.show_edits = bool(cfg.setting("show_edits"))
+        self.refresh_edits()
         self.roll.save_info()  # remembers the first order the job sheet showed
 
     def _show_title(self) -> None:
@@ -6535,6 +6790,7 @@ class JobPage(RollPage):
         new = self.roll.gather()
         self.roll.save_info()
         self._load(new)
+        self.refresh_edits()
         self._show_title()
         self._update_info(len(self.roll.frames), len(self.roll.frames))
         self.canvas.status.emit(f"{len(new)} new frame(s) added to the job" if new else "No new frames on the rolls")
@@ -6773,6 +7029,15 @@ class MainWindow(QMainWindow):
             act.toggled.connect(lambda on, k=key: self.set_exposure_tool(k, on))
             self.expo_actions[key] = act
         m_view.addSeparator()
+        self.edits_action = m_view.addAction("Show My RapidRAW Edits")
+        self.edits_action.setCheckable(True)
+        self.edits_action.setChecked(bool(self.cfg.setting("show_edits")))
+        self.edits_action.setToolTip("Show your RapidRAW edit instead of the plain scan, where one is found:\n"
+                                     "RapidRAW's own preview (EDIT), else an exported copy (EXPORT)")
+        self.edits_action.toggled.connect(self._set_show_edits)
+        m_view.addAction("Exported Edits Folder…").triggered.connect(lambda _c=False: self._choose_edits_folder())
+        if _blake3 is None:
+            m_view.addAction("(RapidRAW previews need: pip install --user blake3)").setEnabled(False)
         self.positive_action = m_view.addAction("Show Negatives as Positives")
         self.positive_action.setShortcut("Ctrl+Shift+N")
         self.positive_action.setCheckable(True)
@@ -7081,6 +7346,23 @@ class MainWindow(QMainWindow):
         w = self.tabs.currentWidget()
         return w if isinstance(w, RollPage) else None
 
+    def _set_show_edits(self, on: bool) -> None:
+        self.cfg.set_setting("show_edits", on)
+        self.cfg.save()
+        for page in self.pages():
+            page.canvas.set_show_edits(on)
+        self.statusBar().showMessage("Showing your RapidRAW edits where found" if on else "Showing the plain scans", 4000)
+
+    def _choose_edits_folder(self) -> None:
+        start = str(self.cfg.setting("edits_folder") or Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "Folder where you export edited photos from RapidRAW", start)
+        if folder:
+            self.cfg.set_setting("edits_folder", folder)
+            self.cfg.save()
+            for page in self.pages():
+                page.refresh_edits()
+            self.statusBar().showMessage(f"Exported edits are looked for in {folder}", 5000)
+
     def edit_in_rapidraw(self) -> None:
         """Open the frame under the mouse (or the selected one) in RapidRAW for edits."""
         page = self.current_page()
@@ -7108,8 +7390,9 @@ class MainWindow(QMainWindow):
         super().changeEvent(e)
         if e.type() == QEvent.ActivationChange and self.isActiveWindow():
             page = self.current_page()
-            if page is not None:  # back from RapidRAW: pick up the stars you changed there
+            if page is not None:  # back from RapidRAW: pick up the stars and edits you changed there
                 page.pull_rapidraw()
+                page.refresh_edits()
 
     # ── star rounds ────────────────────────────────────────────────────────
     def set_round(self, level: int) -> None:
@@ -7957,8 +8240,11 @@ class MainWindow(QMainWindow):
         def full_res(fr: Frame) -> Optional[QPixmap]:  # decode the original scan, sized for its cell
             if fr.path not in cache:
                 try:
-                    img = open_any_image(fr.path)
-                    if page.roll.frame_positive(fr):
+                    if page.canvas.showing_edit(fr) and fr.edit_path is not None:
+                        img = ImageOps.exif_transpose(Image.open(fr.edit_path)).convert("RGB")
+                    else:
+                        img = open_any_image(fr.path)
+                    if page.roll.frame_positive(fr) and not page.canvas.showing_edit(fr):
                         img = as_positive(img, fr.pos_lut)
                     if fr.rotation:
                         img = img.rotate(-90 * fr.rotation, expand=True)
