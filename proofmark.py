@@ -1062,6 +1062,34 @@ MARK_TAGS = {T_STAR: "user:star", T_REJECT: "user:rejected", T_PUSH: "user:push"
              T_CROP: "user:crop"}
 
 
+def rapidraw_rating_change(fr: "Frame") -> Optional[int]:
+    """
+    The star rating you gave this photo in RapidRAW since ProofMark last wrote one, or None.
+    RapidRAW still showing what ProofMark wrote (or nothing at all) is not a change.
+    """
+    rr = rr_sidecar_path(fr.path)
+    if fr.rejected or not rr.exists():
+        return None
+    try:
+        data = json.loads(rr.read_text(encoding="utf-8"))
+        rating = int(data.get("rating") or 0) if isinstance(data, dict) else -1
+    except (OSError, ValueError, TypeError):
+        return None
+    if not 0 <= rating <= 5 or rating == max(0, fr.rating):
+        return None
+    owned: Any = None
+    try:
+        pmd = json.loads(pm_sidecar_path(fr.path).read_text(encoding="utf-8"))
+        owned = (pmd.get("rapidraw") or {}).get("rating") if isinstance(pmd, dict) else None
+    except (OSError, ValueError, AttributeError):
+        pass
+    if owned is not None and str(owned) == str(rating):
+        return None  # RapidRAW still has ProofMark's rating: a change made here is on its way there
+    if owned is None and rating == 0:
+        return None
+    return rating
+
+
 def _owned_rating_ok(current: Any, owned: Any) -> bool:
     """ProofMark may set a rating only if there is none yet, or it is still the one ProofMark set."""
     return current in (None, 0, "0", "") or (owned is not None and str(current) == str(owned))
@@ -1105,6 +1133,8 @@ def merge_rapidraw(image: Path, exif_values: dict[str, str], rating: int, tags: 
     current_rating = data.get("rating", 0)
     if _owned_rating_ok(current_rating, owned.get("rating")):
         data["rating"] = rating
+        new_owned["rating"] = rating or None
+    elif str(current_rating) == str(rating):  # taken from RapidRAW, or both agree: ProofMark may change it later
         new_owned["rating"] = rating or None
 
     current_tags = [t for t in (data.get("tags") or []) if isinstance(t, str)]
@@ -3292,6 +3322,13 @@ def _draw_glyph(kind: str, p: QPainter, s: float) -> None:
         a, b = QPointF(s * 0.66, s * 0.52), QPointF(s - m * 0.5, s * 0.52)
         p.drawLine(a, b)
         p.drawPolyline([QPointF(b.x() - s * 0.13, s * 0.39), b, QPointF(b.x() - s * 0.13, s * 0.65)])
+    elif kind == "develop":  # editing sliders
+        for k, x in enumerate((0.35, 0.65, 0.45)):
+            y = s * (0.25 + 0.25 * k)
+            p.drawLine(QPointF(m * 0.6, y), QPointF(s - m * 0.6, y))
+            p.setBrush(p.pen().color())
+            p.drawEllipse(QPointF(s * x, y), s * 0.08, s * 0.08)
+            p.setBrush(Qt.NoBrush)
     elif kind == "job":  # three film frames from different rolls, stacked
         w, h = s * 0.5, s * 0.34
         for k in range(3):
@@ -6097,6 +6134,26 @@ class RollPage(QWidget):
     def pending(self) -> int:
         return len(self._sync_dirty)
 
+    def pull_rapidraw(self) -> int:
+        """Take star ratings you changed in RapidRAW. A change here that hasn't synced yet is kept."""
+        changed = 0
+        for i, fr in enumerate(self.roll.frames):
+            if i in self._sync_dirty:
+                continue
+            new = rapidraw_rating_change(fr)
+            if new is None:
+                continue
+            fr.user_rating = new
+            self._sync_dirty.add(i)  # writes it back, so ProofMark and RapidRAW agree from now on
+            changed += 1
+        if changed:
+            self._schedule_sync()
+            self.canvas.roundChanged.emit()
+            self.canvas.viewport().update()
+            self.canvas.status.emit(f"Took {changed} star rating(s) you changed in RapidRAW")
+            self.dirty.emit()
+        return changed
+
     def build_job(self, idx: int) -> SyncJob:
         fr = self.roll.frames[idx]
         return sync_job_for(self.cfg, self.roll.source_of(fr), fr)
@@ -6547,6 +6604,7 @@ KEYS_TEXT = (
     "Star colours rate too: green 5, red 5, yellow 4, silver 3 (Settings ▸ Files & Sync)\n"
     "STAR ROUNDS  (toolbar 1★…5★)  Review the N-star photos; K keeps one (one star more, K again undoes);\n"
     "kept photos dim with a green ▲, an amber dot = not looked at yet; Next Round lights up when all are seen\n"
+    "Ctrl+R  Edit the photo in RapidRAW (stars you change there come back when you return)\n"
     "6 / 7 / 8 / 9  Colour label red / yellow / green / blue (again removes it; purple in Frame ▸ Colour Label)\n\n"
     "FRAME ORDER\n"
     "Ctrl+drag a frame  Move it     Alt+arrows  Move the frame     Ctrl+Shift+H  Hide / show on the sheet\n"
@@ -6693,6 +6751,7 @@ class MainWindow(QMainWindow):
         m_frame.addSeparator()
         m_frame.addAction("Keep for Next Round (one star more)\tK").triggered.connect(lambda _c=False: self._canvas_call("keep_frame"))
         self._act(m_frame, "Next Round", self.next_round)
+        self._act(m_frame, "Edit in RapidRAW", self.edit_in_rapidraw, "Ctrl+R")
         self._act(m_frame, "Refresh Job (add newly starred frames)", self.refresh_job, "Ctrl+Shift+R")
         self._act(m_frame, "Hide / Show Frame on the Sheet", lambda: self._canvas_call("toggle_hidden"), "Ctrl+Shift+H")
         self._act(m_frame, "Add Photos to This Roll…", self.add_photos, "Ctrl+Shift+O")
@@ -6794,6 +6853,14 @@ class MainWindow(QMainWindow):
             act.setToolTip(tip + "\nActs on the enlarged frame, or the last one you clicked. Display only.")
             act.triggered.connect(lambda _c=False, n=steps: self._canvas_call("rotate_frame", n))
             tb.addAction(act)
+        self.rapidraw_action = QAction("Edit in RapidRAW", self)
+        _ic = tool_icon("tool:develop")
+        if _ic is not None:
+            self.rapidraw_action.setIcon(_ic)
+        self.rapidraw_action.setToolTip("Edit in RapidRAW  (Ctrl+R): the frame under the mouse, or the last one clicked.\n"
+                                        "Stars you change in RapidRAW come back here when you return.")
+        self.rapidraw_action.triggered.connect(lambda _c=False: self.edit_in_rapidraw())
+        tb.addAction(self.rapidraw_action)
         self.print_action = QAction("Print Sheet", self)
         _ic = tool_icon("adw:printer")
         if _ic is not None:
@@ -7013,6 +7080,36 @@ class MainWindow(QMainWindow):
     def current_page(self) -> Optional[RollPage]:
         w = self.tabs.currentWidget()
         return w if isinstance(w, RollPage) else None
+
+    def edit_in_rapidraw(self) -> None:
+        """Open the frame under the mouse (or the selected one) in RapidRAW for edits."""
+        page = self.current_page()
+        if page is None:
+            self.statusBar().showMessage("Import a roll first.", 4000)
+            return
+        idx = page.canvas._target_frame()
+        if idx < 0:
+            return
+        page.flush_sync()  # RapidRAW should see the newest stars and labels
+        exe = shutil.which("RapidRAW") or shutil.which("rapidraw")
+        if exe is None:
+            QMessageBox.information(self, "Edit in RapidRAW", "RapidRAW isn't installed (no RapidRAW command found).")
+            return
+        path = page.roll.frames[idx].path
+        try:
+            subprocess.Popen([exe, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Edit in RapidRAW", f"Couldn't start RapidRAW:\n{exc}")
+            return
+        self.statusBar().showMessage(f"Opening {path.name} in RapidRAW — stars you change there come back here", 8000)
+
+    def changeEvent(self, e) -> None:  # noqa: N802
+        super().changeEvent(e)
+        if e.type() == QEvent.ActivationChange and self.isActiveWindow():
+            page = self.current_page()
+            if page is not None:  # back from RapidRAW: pick up the stars you changed there
+                page.pull_rapidraw()
 
     # ── star rounds ────────────────────────────────────────────────────────
     def set_round(self, level: int) -> None:
@@ -7267,6 +7364,8 @@ class MainWindow(QMainWindow):
 
     def _tab_changed(self, _i: int) -> None:
         page = self.current_page()
+        if page is not None:
+            page.pull_rapidraw()
         self._show_roll_state()
         self._update_round_ui()
         if page:
