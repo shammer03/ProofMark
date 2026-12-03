@@ -134,9 +134,9 @@ Image.MAX_IMAGE_PIXELS = None
 # ════════════════════════════════════════════════════════════════════════════
 
 APP_NAME = "ProofMark"
-APP_VERSION = "1.5.1"
-BUILD_NUMBER = 14
-BUILD_DATE = "2026-10-09"
+APP_VERSION = "1.6.0"
+BUILD_NUMBER = 15
+BUILD_DATE = "2026-12-03"
 RELEASE_CHANNEL = "stable"
 APP_ID = "io.github.shammer03.ProofMark"  # reverse-DNS id used by Flatpak / AppStream; change to your own
 UPDATE_REPO = "shammer03/ProofMark"  # GitHub "owner/repo" that publishes releases (or set it in Settings ▸ Updates)
@@ -145,6 +145,14 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 # Newest first. `release.py bump` inserts new entries at the marker.
 CHANGELOG: list[tuple[str, str, list[str]]] = [
     # <changelog-insert>
+    ("1.6.0", "2026-12-03", [
+        "Jobs: several rolls of one shoot on one sheet (New Job), each frame keeping its own roll's film and gear",
+        'Star rounds: the sheet is in the round of its lowest stars, K keeps a photo (K again undoes), Next Round moves on when you click it',
+        'Group Similar toolbar toggle puts look-alike shots side by side; press again for the old order',
+        "Your RapidRAW edits on the sheet (RapidRAW's own preview, else an export), stars changed in RapidRAW come back, Ctrl+R opens a photo in RapidRAW",
+        'Toolbars fit smaller screens; View and Show are compact dropdowns; round counter and sync in the status bar',
+        'No restore pop-up at start: Reopen Last Session is in the File menu',
+        'Fixed: the start-up error message on Python 3.15']),
     ("1.5.1", "2026-10-09", [
         'Wax colours run Green, Silver, Yellow, Red; Star ratings follow (5, 4, 3, 2)',
         "Choose the pencil's starting colour in Settings ▸ Contact Sheet",
