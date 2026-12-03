@@ -64,9 +64,13 @@ def _startup_failed(exc: ImportError) -> None:
     text = missing_library_help(exc)
     print(text, file=sys.stderr)
     try:
+        details = "".join(traceback.format_exception(exc))
+    except Exception:  # Python 3.15 may fail formatting an import error for a module that can't load
+        details = f"{type(exc).__name__}: {exc}\n"
+    try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         with CRASH_LOG.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n=== {APP_START} start-up ===\n{''.join(traceback.format_exception(exc))}")
+            fh.write(f"\n=== {APP_START} start-up ===\n{details}")
     except OSError:
         pass
     for cmd in (["zenity", "--error", "--title=ProofMark", "--no-markup", f"--text={text}"],
@@ -720,6 +724,238 @@ class Roll:
     def extras_table(self) -> dict[str, dict[str, Any]]:
         return {fr.name: fr.extras() for fr in self.frames
                 if fr.user_rating is not None or fr.note or fr.rotation or fr.label}
+
+    # A roll is its frames' own source. A job (JobRoll) answers these from each frame's real roll,
+    # so film, gear and sidecar data always come from where the photo actually lives.
+    def source_of(self, fr: Frame) -> "Roll":
+        return self
+
+    def frame_film(self, i: int) -> str:
+        return self.film
+
+    def frame_positive(self, fr: Frame) -> bool:
+        return self.positive
+
+    def caption(self, i: int) -> str:
+        """Extra words beside a frame's name in Compare (a job names the frame's roll and film)."""
+        return ""
+
+
+def prepare_roll(cfg: "ConfigStore", folder: Path, film: str = "", camera: str = "", lens: str = "") -> Roll:
+    """A roll as ProofMark opens it: saved gear first, else a film in the folder name, else your defaults."""
+    prof = cfg.profile
+    roll = Roll(folder, film, camera or prof.get("camera", ""), lens or prof.get("lens", ""))
+    guess_date, guess_film = parse_folder_info(folder.name, [f["name"] for f in cfg.films],
+                                               {f["name"]: list(f.get("aliases") or []) for f in cfg.films})
+    if not roll.film:  # no film saved for this roll: a listed film in the folder name, else your default
+        roll.film = guess_film or prof.get("film", "")
+    if not roll.shot_date:
+        roll.shot_date = guess_date
+    return roll
+
+
+JOB_FILE = ".proofmark-job.json"
+JOB_RULES = [("rated", "Stars & ratings (1 ★ and up)"), ("3up", "3 ★ and up"),
+             ("norejects", "Every frame except rejects")]
+
+
+def is_job_folder(folder: Path) -> bool:
+    return (folder / JOB_FILE).is_file()
+
+
+def roll_tag(folder: Path) -> str:
+    """Short name for a roll on a job's film strip: "063" for 2026-063_…, else the folder name."""
+    m = re.match(r"^\d{4}-(\d{2,4})(?:\D|$)", folder.name)
+    return m.group(1) if m else folder.name[:10]
+
+
+class JobRoll(Roll):
+    """
+    A job: the chosen frames of several rolls on one sheet (e.g. every starred frame of a 5-roll shoot).
+
+    Frames are not copied. Each Frame object belongs to its real roll and is shared with that roll's
+    tab when both are open, so a star given here is the same star there. Sidecars are written next to
+    the photo with its own roll's film and gear. The job keeps only its own file, <job folder>/.proofmark-job.json:
+    title, notes, which rolls, the rule for which frames, and the job's frame order (by full path).
+    """
+
+    def __init__(self, folder: Path, get_source: Callable[[Path], Roll]) -> None:
+        self.folder = folder
+        try:
+            info = json.loads(self.note_file.read_text(encoding="utf-8"))
+            info = info if isinstance(info, dict) else {}
+        except (OSError, ValueError):
+            info = {}
+        self.info = info
+        self.title = str(info.get("title") or folder.name)
+        self.shot_date = str(info.get("shot_date") or "")
+        self.note = str(info.get("note") or "")
+        self.client = str(info.get("client") or "")
+        self.lab = ""
+        self.keywords: list[str] = []
+        self.positive = False
+        self.camera = self.lens = ""
+        self.push = 0
+        self.rule = str(info.get("rule") or "rated")
+        if self.rule not in dict(JOB_RULES):
+            self.rule = "rated"
+        self.source_folders = [Path(x) for x in info.get("rolls") or []]
+        self.pinned = [Path(x) for x in info.get("pinned") or []]
+        self.get_source = get_source
+        self.sources: dict[str, Roll] = {}      # resolved roll folder -> its Roll (shared with an open tab)
+        self._src: dict[int, tuple[Roll, int]] = {}  # id(frame) -> (its roll, index there)
+        self.frames = []
+        self.order = []
+        self.hidden = set()
+        self.missing: list[str] = []            # rolls that could not be found (unplugged drive…)
+        self.gather(list(info.get("order") or []), set(info.get("hidden") or []))
+
+    @property
+    def note_file(self) -> Path:
+        return self.folder / JOB_FILE
+
+    def _source(self, folder: Path) -> Optional[Roll]:
+        key = str(folder.resolve())
+        if key not in self.sources:
+            if not folder.is_dir():
+                return None
+            self.sources[key] = self.get_source(folder)
+        return self.sources[key]
+
+    def gather(self, order: Optional[list[str]] = None, hidden: Optional[set[str]] = None) -> list[int]:
+        """
+        Collect the frames the rule picks from every roll (plus photos added by hand). Frames already in
+        the job stay, so nothing vanishes from under you mid-cull; returns the indices of new frames.
+        """
+        if order is None:
+            order = [self.key(i) for i in self.order]
+        if hidden is None:
+            hidden = {self.key(i) for i in self.hidden}
+        have = {str(fr.path.resolve()) for fr in self.frames}
+        pinned = {str(p.resolve()) for p in self.pinned if p.exists()}
+        new: list[int] = []
+        self.missing = []
+
+        def take(src: Roll, j: int) -> None:
+            fr = src.frames[j]
+            real = str(fr.path.resolve())
+            if real in have:
+                return
+            have.add(real)
+            self._src[id(fr)] = (src, j)
+            self.frames.append(fr)
+            new.append(len(self.frames) - 1)
+
+        for folder in self.source_folders:
+            src = self._source(folder)
+            if src is None:
+                self.missing.append(str(folder))
+                continue
+            for j in src.order:
+                fr = src.frames[j]
+                if str(fr.path.resolve()) in pinned or frame_passes(fr, self.rule):
+                    take(src, j)
+        for p in self.pinned:  # photos added by hand, from any folder
+            if not p.is_file():
+                continue
+            src = self._source(p.parent)
+            if src is None:
+                continue
+            for j, fr in enumerate(src.frames):
+                if fr.path.resolve() == p.resolve():
+                    take(src, j)
+        if new and len(new) == len(self.frames):  # first gathering: the saved order, if any
+            pos = {k: n for n, k in enumerate(order)}
+            self.order = sorted(range(len(self.frames)), key=lambda i: (pos.get(self.key(i), 10 ** 6), i))
+            self.hidden = {i for i in range(len(self.frames)) if self.key(i) in hidden}
+        else:
+            self.order += new
+        return new
+
+    def key(self, i: int) -> str:
+        return str(self.frames[i].path)
+
+    @property
+    def display_title(self) -> str:
+        return self.title or self.folder.name
+
+    def source_of(self, fr: Frame) -> Roll:
+        src = self._src.get(id(fr))
+        return src[0] if src else self
+
+    def frame_film(self, i: int) -> str:
+        return self.source_of(self.frames[i]).film
+
+    def frame_positive(self, fr: Frame) -> bool:
+        src = self.source_of(fr)
+        return src.positive if src is not self else False
+
+    def source_label(self, i: int) -> str:
+        src, j = self._src.get(id(self.frames[i]), (self, -1))
+        return src.label(j) if src is not self and 0 <= j < len(src.frames) else "?"
+
+    def label(self, i: int) -> str:
+        """On a job's film strip: the frame's roll and its number there, e.g. "063·14"."""
+        src = self.source_of(self.frames[i])
+        return f"{roll_tag(src.folder)}·{self.source_label(i)}"
+
+    def caption(self, i: int) -> str:
+        src = self.source_of(self.frames[i])
+        return "  ·  ".join(x for x in (src.display_title if src.title else src.folder.name, src.film) if x)
+
+    @property
+    def film(self) -> str:  # for the printed header: every film in the job
+        films: list[str] = []
+        for src in self.sources.values():
+            if src.film and src.film not in films:
+                films.append(src.film)
+        return " / ".join(films)
+
+    @film.setter
+    def film(self, _value: str) -> None:  # a job has no film of its own; each frame keeps its roll's
+        pass
+
+    def add_files(self, paths: list[Path]) -> list[int]:
+        for p in paths:
+            if p.is_file() and p.suffix.lower() in ALL_EXTS and all(p.resolve() != q.resolve() for q in self.pinned):
+                self.pinned.append(p)
+        return self.gather()
+
+    def save_info(self) -> None:
+        """Writes only the job's own file, never anything in a roll folder."""
+        try:
+            atomic_write_json(self.note_file, {
+                "version": 1, "kind": "proofmark-job", "title": self.title, "client": self.client,
+                "shot_date": self.shot_date, "note": self.note, "rule": self.rule,
+                "rolls": [str(f) for f in self.source_folders], "pinned": [str(p) for p in self.pinned],
+                "order": [self.key(i) for i in self.order], "hidden": sorted(self.key(i) for i in self.hidden)})
+        except OSError:
+            pass
+
+    save_note = save_info
+
+    def marks_table(self) -> dict[str, list[dict[str, Any]]]:
+        return {str(fr.path): [m.to_dict() for m in fr.marks] for fr in self.frames if fr.marks}
+
+    def extras_table(self) -> dict[str, dict[str, Any]]:
+        return {str(fr.path): fr.extras() for fr in self.frames
+                if fr.user_rating is not None or fr.note or fr.rotation or fr.label}
+
+    def apply_marks(self, table: dict[str, list[dict[str, Any]]],
+                    extras: Optional[dict[str, dict[str, Any]]] = None, only: Optional[set[str]] = None) -> None:
+        """Session marks by full path; `only` limits them to rolls this job read from disk itself."""
+        for fr in self.frames:
+            key = str(fr.path)
+            src = self.source_of(fr)
+            if only is not None and str(src.folder.resolve()) not in only:
+                continue
+            if key in table:
+                try:
+                    fr.marks = [Mark.from_dict(m) for m in table[key]]
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if extras and isinstance(extras.get(key), dict):
+                fr.apply_extras(extras[key])
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -2856,7 +3092,8 @@ class ExportSelectsDialog(QDialog):
             QMessageBox.information(self, "Export Selects", "No frames are rated that high yet.")
             return
         dest = Path(self.dest.text().strip()).expanduser()
-        if dest.resolve() == self.roll.folder.resolve():
+        rolls = {self.roll.source_of(fr).folder.resolve() for _i, fr in frames} | {self.roll.folder.resolve()}
+        if dest.resolve() in rolls:
             QMessageBox.warning(self, "Export Selects", "Choose a different folder from the roll itself.")
             return
         copied = skipped = 0
@@ -2881,8 +3118,9 @@ class ExportSelectsDialog(QDialog):
                     w = csv.writer(fh)
                     w.writerow(["frame", "file", "rating", "marks", "note", "roll", "film", "camera", "lens"])
                     for i, fr in frames:
+                        src = self.roll.source_of(fr)
                         w.writerow([self.roll.label(i), fr.name, fr.rating, " ".join(sorted({m.kind for m in fr.marks})),
-                                    fr.note, self.roll.folder.name, self.roll.film, self.roll.camera, self.roll.lens])
+                                    fr.note, src.folder.name, src.film, src.camera, src.lens])
         except OSError as exc:
             QMessageBox.warning(self, "Export Selects", f"Export stopped:\n{exc}")
             return
@@ -3306,6 +3544,16 @@ class SyncJob:
     film: str
     extras: dict[str, Any]  # keyboard rating, note, rotation, colour label
     roll: dict[str, Any] = field(default_factory=dict)  # title, shot date, lab, keywords
+
+
+def sync_job_for(cfg: "ConfigStore", roll: Roll, fr: Frame) -> SyncJob:
+    """A frame's sidecar data, always with the film, gear and roll info of the roll the photo is in."""
+    prof = cfg.profile
+    return SyncJob(fr.path, [m.to_dict() for m in fr.marks], fr.rating, prof.get("artist", ""),
+                   prof.get("copyright", ""), roll.camera, roll.lens,
+                   int(cfg.film_meta(roll.film).get("iso", 400)), roll.film, fr.extras(),
+                   {"title": roll.display_title, "shot_date": roll.shot_date, "lab": roll.lab,
+                    "keywords": list(roll.keywords), "push": roll.push})
 
 
 class RapidSyncWorker(QThread):
@@ -3796,6 +4044,7 @@ class SheetJob:
     indices: Optional[list[int]] = None  # the Show filter, in sheet order
     marks: bool = False             # grease marks, ratings and notes on the sheet
     sideways: bool = False          # vertical frames lie sideways, as on 35 mm film
+    meta_for: Optional[Callable[[int], dict[str, Any]]] = None  # film edge per frame (a job mixes films)
 
 
 def paint_sheet_page(p: QPainter, rect: QRectF, lay: SheetLayout, job: SheetJob, page: int) -> None:
@@ -3814,7 +4063,8 @@ def paint_sheet_page(p: QPainter, rect: QRectF, lay: SheetLayout, job: SheetJob,
         else:
             i = shown[first + k]
             fr = job.roll.frames[i]
-            paint_frame_clean(p, cell, lay.rebate_h, job.roll.label(i), job.meta, job.pixmap_for(fr),
+            meta = job.meta_for(i) if job.meta_for is not None else job.meta
+            paint_frame_clean(p, cell, lay.rebate_h, job.roll.label(i), meta, job.pixmap_for(fr),
                               job.ink_saver, fr if job.marks else None, job.sideways)
     if job.marks:  # grease goes on after every frame, so it may run onto the film around a photo
         for k in range(min(lay.per_page, n - first)):
@@ -4082,6 +4332,44 @@ class LoupeOverlay(QWidget):
         super().leaveEvent(e)
 
 
+SIMILAR_BITS = 16  # of 64: tuned on a real engagement shoot — 16 matched only true look-alikes, 17+ began to mix scenes
+
+
+def frame_hash(fr: Frame) -> Optional[int]:
+    """64-bit difference hash of a frame's thumbnail: its light-and-shade layout, not its colours or film."""
+    if fr.thumb0 is None:
+        return None
+    im = _qimage_to_pil(fr.thumb0).convert("L")
+    if fr.rotation:
+        im = im.rotate(-90 * fr.rotation, expand=True)
+    im = ImageOps.autocontrast(im).resize((9, 8), Image.LANCZOS)
+    px = im.tobytes()  # one byte per pixel, row by row
+    bits = 0
+    for row in range(8):
+        for col in range(8):
+            bits = (bits << 1) | int(px[row * 9 + col] > px[row * 9 + col + 1])
+    return bits
+
+
+def similar_groups(order: list[int], hashes: dict[int, int], limit: int = SIMILAR_BITS) -> list[list[int]]:
+    """Frames whose hashes chain within `limit` bits share a group; groups keep their first frame's place."""
+    parent = {i: i for i in order}
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for a_pos, a in enumerate(order):
+        for b in order[a_pos + 1:]:
+            if bin(hashes[a] ^ hashes[b]).count("1") <= limit:
+                parent[find(b)] = find(a)
+    groups: dict[int, list[int]] = {}
+    for i in order:
+        groups.setdefault(find(i), []).append(i)
+    return sorted(groups.values(), key=lambda g: order.index(g[0]))
+
+
 class ContactSheetCanvas(QAbstractScrollArea):
     """
     Edge-to-edge contact sheet with rebate bars, grease marks, loupe and 2-up compare.
@@ -4158,7 +4446,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
         self.show_hist = self.show_clip = self.show_peak = False  # exposure tools in the loupe
         self._expo: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
         self._press: Optional[dict[str, Any]] = None  # a press waiting to be a click (zoom) or a drag (draw)
-        self._pix_cache: "OrderedDict[Path, QPixmap]" = OrderedDict()
+        self._pix_cache: "OrderedDict[tuple[Path, int], QPixmap]" = OrderedDict()
 
         self.setFrameShape(QFrame.NoFrame)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -4269,7 +4557,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
         if fr.thumb0 is None or fr.preview0 is None:
             return
         thumb0, preview0 = fr.thumb0, fr.preview0
-        if self.roll.positive:
+        if self.roll.frame_positive(fr):
             if fr.pos0 is None:
                 prev = _qimage_to_pil(fr.preview0)
                 fr.pos_lut = positive_lut(prev)
@@ -4281,11 +4569,10 @@ class ContactSheetCanvas(QAbstractScrollArea):
         fr.preview = preview0.transformed(t) if fr.rotation else preview0
         fr.thumb = QPixmap.fromImage(thumb)
         fr.aspect = max(0.05, fr.preview.width() / max(1, fr.preview.height()))
-        self._pix_cache.pop(fr.path, None)
 
     def set_positive(self, on: bool) -> None:
         """Show scanned negatives as positives, on screen and on printed or exported sheets only."""
-        if self.roll.positive == on:
+        if self.roll.positive == on or isinstance(self.roll, JobRoll):  # a job shows each roll as that roll does
             return
         self.roll.positive = on
         self.roll.save_info()
@@ -4398,6 +4685,19 @@ class ContactSheetCanvas(QAbstractScrollArea):
     def sort_by_name(self) -> None:
         order = sorted(self.roll.order, key=lambda i: natural_key(self.frames[i].name))
         self._set_order(order, self.roll.hidden, "Frames sorted by file name")
+
+    def group_similar(self) -> None:
+        """Put look-alike frames side by side (same pose shot on different rolls), keeping the sheet's order otherwise."""
+        shown = [i for i in self.roll.order if i not in self.roll.hidden]
+        hashes = {i: frame_hash(self.frames[i]) for i in shown}
+        if any(h is None for h in hashes.values()):
+            self.status.emit("Wait until every frame has loaded, then group again.")
+            return
+        groups = similar_groups(shown, hashes)  # type: ignore[arg-type]
+        order = [i for g in groups for i in g] + [i for i in self.roll.order if i in self.roll.hidden]
+        n = sum(1 for g in groups if len(g) > 1)
+        self._set_order(order, self.roll.hidden, f"{n} group(s) of similar shots put side by side (Ctrl+Z undoes)"
+                        if n else "No look-alike frames found")
 
     def toggle_hidden(self) -> None:
         idx = self._target_frame()
@@ -4599,14 +4899,15 @@ class ContactSheetCanvas(QAbstractScrollArea):
     def preview_pixmap(self, fr: Frame) -> Optional[QPixmap]:
         if fr.preview is None:
             return fr.thumb
-        pm = self._pix_cache.get(fr.path)
+        key = (fr.path, fr.preview.cacheKey())  # a frame shared with another tab may have been turned there
+        pm = self._pix_cache.get(key)
         if pm is None:
             pm = QPixmap.fromImage(fr.preview)
-            self._pix_cache[fr.path] = pm
+            self._pix_cache[key] = pm
             while len(self._pix_cache) > 8:
                 self._pix_cache.popitem(last=False)
         else:
-            self._pix_cache.move_to_end(fr.path)
+            self._pix_cache.move_to_end(key)
         return pm
 
     # ── mark bookkeeping ───────────────────────────────────────────────────
@@ -4934,7 +5235,7 @@ class ContactSheetCanvas(QAbstractScrollArea):
         p.restore()
 
     def _paint_rebate(self, p: QPainter, i: int, cell: QRectF) -> None:
-        paint_rebate_strip(p, cell, self.rebate_h, self.roll.label(i), self.roll_film_meta())
+        paint_rebate_strip(p, cell, self.rebate_h, self.roll.label(i), self._film_lookup(self.roll.frame_film(i)))
 
     def roll_film_meta(self) -> dict[str, Any]:
         return self._film_lookup(self.roll.film)
@@ -4997,6 +5298,8 @@ class ContactSheetCanvas(QAbstractScrollArea):
                 for mk in fr.marks:
                     draw_mark(p, mk, img, max(1.8, img.width() * MARK_WIDTH))
                 label = f"[{tag}]  {self.roll.label(idx)}  {fr.name}"
+                if self.roll.caption(idx):
+                    label += f"  ·  {self.roll.caption(idx)}"
             else:
                 p.setPen(QColor("#777777"))
                 p.drawText(box, Qt.AlignCenter, "Hover a frame in the grid below for [B]")
@@ -5437,19 +5740,18 @@ class RollPage(QWidget):
     def __init__(self, cfg: ConfigStore, folder: Path, camera: str, film: str, lens: str,
                  marks: Optional[dict[str, list[dict[str, Any]]]], columns: int, view: str, tool: str,
                  loupe: bool, parent: Optional[QWidget] = None,
-                 extras: Optional[dict[str, dict[str, Any]]] = None) -> None:
+                 extras: Optional[dict[str, dict[str, Any]]] = None, shared: Optional[Roll] = None) -> None:
         super().__init__(parent)
         self.cfg = cfg
-        self.roll = Roll(folder, film, camera, lens)
-        guess_date, guess_film = parse_folder_info(folder.name, [f["name"] for f in cfg.films],
-                                                   {f["name"]: list(f.get("aliases") or []) for f in cfg.films})
-        if not self.roll.film:  # no film saved for this roll: a listed film in the folder name, else your default
-            self.roll.film = guess_film or cfg.profile.get("film", "")
-        if not self.roll.shot_date:
-            self.roll.shot_date = guess_date
-        self.roll.load_sidecar_marks()
-        if marks or extras:
-            self.roll.apply_marks(marks or {}, extras)
+        if shared is not None:
+            # An open job already holds this roll: use the very same frames, so a star given in either tab
+            # is one star. Its marks in memory are the newest, so neither the sidecars nor the session replace them.
+            self.roll = shared
+        else:
+            self.roll = prepare_roll(cfg, folder, film, camera, lens)
+            self.roll.load_sidecar_marks()
+            if marks or extras:
+                self.roll.apply_marks(marks or {}, extras)
         self.canvas = ContactSheetCanvas(self.roll)
         self.canvas._film_lookup = cfg.film_meta  # type: ignore[method-assign,assignment]
         self.canvas.full_columns = columns
@@ -5593,12 +5895,7 @@ class RollPage(QWidget):
 
     def build_job(self, idx: int) -> SyncJob:
         fr = self.roll.frames[idx]
-        prof = self.cfg.profile
-        return SyncJob(fr.path, [m.to_dict() for m in fr.marks], fr.rating, prof.get("artist", ""),
-                       prof.get("copyright", ""), self.roll.camera, self.roll.lens,
-                       int(self.cfg.film_meta(self.roll.film).get("iso", 400)), self.roll.film, fr.extras(),
-                       {"title": self.roll.display_title, "shot_date": self.roll.shot_date, "lab": self.roll.lab,
-                        "keywords": list(self.roll.keywords), "push": self.roll.push})
+        return sync_job_for(self.cfg, self.roll.source_of(fr), fr)
 
     def flush_sync(self, everything: bool = False) -> None:
         """Sync the changed frames now (or every frame)."""
@@ -5663,6 +5960,368 @@ class RollPage(QWidget):
             loader.wait()  # stops after the current file; a QThread destroyed while running aborts the app
 
 
+class JobInfoDialog(QDialog):
+    """Name, client, shoot date and notes for a job (nothing here is written into the photos)."""
+
+    def __init__(self, job: JobRoll, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.job = job
+        self.setWindowTitle(f"Job Info — {job.display_title}")
+        self.resize(560, 380)
+        self.title = QLineEdit(job.title)
+        self.client = QLineEdit(job.client)
+        self.client.setPlaceholderText("Who the photos are for")
+        self.date = QLineEdit(job.shot_date)
+        self.date.setPlaceholderText("YYYY-MM-DD")
+        self.rule = QComboBox()
+        for key, name in JOB_RULES:
+            self.rule.addItem(name, key)
+        self.rule.setCurrentIndex(max(0, self.rule.findData(job.rule)))
+        self.note = QPlainTextEdit(job.note)
+        self.note.setPlaceholderText("Notes for the job: what the client asked for, delivery date…")
+        rolls = QLabel("\n".join(str(f) for f in job.source_folders) or "(none)")
+        rolls.setStyleSheet("color:#999;")
+        rolls.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form = QFormLayout()
+        form.addRow("Job name", self.title)
+        form.addRow("Client", self.client)
+        form.addRow("Shoot date", self.date)
+        form.addRow("Frames", self.rule)
+        form.addRow("Notes", self.note)
+        form.addRow("Rolls", rolls)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(buttons)
+
+    def _save(self) -> None:
+        date = self.date.text().strip()
+        if date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            QMessageBox.warning(self, "Shoot date", "Please write the date as YYYY-MM-DD, or leave it empty.")
+            return
+        j = self.job
+        j.title = self.title.text().strip() or j.folder.name
+        j.client, j.shot_date = self.client.text().strip(), date
+        j.note = self.note.toPlainText().strip()
+        j.rule = str(self.rule.currentData() or "rated")
+        self.accept()
+
+
+class NewJobDialog(QDialog):
+    """Pick the rolls of one shoot; the job sheet then shows their chosen frames together."""
+
+    def __init__(self, win: "MainWindow") -> None:
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("New Job")
+        self.resize(720, 520)
+        self.folder: Optional[Path] = None
+        self._counts: dict[str, tuple[int, int]] = {}
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("e.g. Alex & Sam – engagement session")
+        self.name.textChanged.connect(self._update)
+        self.rolls = QListWidget()
+        self.rolls.itemChanged.connect(lambda _i: self._update())
+        for page in win.pages():
+            if not isinstance(page, JobPage):
+                self._add_roll(page.roll.folder, checked=True)
+        add = QPushButton("Add Roll Folders…")
+        add.clicked.connect(self._browse_rolls)
+        self.rule = QComboBox()
+        for key, name in JOB_RULES:
+            self.rule.addItem(name, key)
+        self.rule.currentIndexChanged.connect(lambda _i: self._update())
+        default_home = Path.home() / "Pictures" / "ProofMark Jobs"
+        self.where = QLineEdit(str(win.cfg.data.get("jobs_folder") or default_home))
+        self.where.textChanged.connect(self._update)
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._browse_where)
+        where_row = QHBoxLayout()
+        where_row.addWidget(self.where, 1)
+        where_row.addWidget(browse)
+        self.count = QLabel("")
+        self.count.setObjectName("amber")
+        self.count.setWordWrap(True)
+        form = QFormLayout()
+        form.addRow("Job name", self.name)
+        roll_box = QVBoxLayout()
+        roll_box.addWidget(self.rolls, 1)
+        roll_box.addWidget(add, 0, Qt.AlignLeft)
+        form.addRow("Rolls", roll_box)
+        form.addRow("Show", self.rule)
+        form.addRow("Save job in", where_row)
+        hint = QLabel("The photos stay where they are: nothing is copied or moved. Stars, marks and labels you\n"
+                      "give on the job sheet are saved with each photo, exactly as on its own roll.")
+        hint.setStyleSheet("color:#999;")
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = buttons.button(QDialogButtonBox.Ok)
+        self.ok.setText("Create Job")
+        buttons.accepted.connect(self._create)
+        buttons.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addLayout(form, 1)
+        lay.addWidget(self.count)
+        lay.addWidget(hint)
+        lay.addWidget(buttons)
+        self._update()
+
+    def _add_roll(self, folder: Path, checked: bool = True) -> None:
+        for k in range(self.rolls.count()):
+            if Path(self.rolls.item(k).data(Qt.UserRole)).resolve() == folder.resolve():
+                self.rolls.item(k).setCheckState(Qt.Checked)
+                return
+        if is_job_folder(folder):
+            return
+        item = QListWidgetItem(folder.name)
+        item.setToolTip(str(folder))
+        item.setData(Qt.UserRole, str(folder))
+        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self.rolls.addItem(item)
+
+    def _browse_rolls(self) -> None:
+        dlg = self.win.roll_folder_dialog()
+        dlg.setWindowTitle("Add rolls to the job — pick one or more roll folders (Ctrl / Shift for several)")
+        dlg.setLabelText(QFileDialog.Accept, "Add")
+        if dlg.exec() == QDialog.Accepted:
+            for f in dlg.selectedFiles():
+                if Path(f).is_dir():
+                    self._add_roll(Path(f))
+            self._update()
+
+    def _browse_where(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Save jobs in", self.where.text())
+        if folder:
+            self.where.setText(folder)
+
+    def chosen_rolls(self) -> list[Path]:
+        return [Path(self.rolls.item(k).data(Qt.UserRole)) for k in range(self.rolls.count())
+                if self.rolls.item(k).checkState() == Qt.Checked]
+
+    def _count(self, folder: Path) -> tuple[int, int]:
+        """(frames the rule picks, frames on the roll), read from the open tab or the sidecars."""
+        rule = str(self.rule.currentData())
+        key = f"{folder.resolve()}|{rule}"
+        if key not in self._counts:
+            src = self.win._open_roll(folder)
+            if src is None:
+                src = Roll(folder, "", "", "")
+                src.load_sidecar_marks()
+            self._counts[key] = (sum(frame_passes(fr, rule) for fr in src.frames), len(src.frames))
+        return self._counts[key]
+
+    def target(self) -> Optional[Path]:
+        name = re.sub(r'[\\/:*?"<>|]+', "-", self.name.text()).strip(" .")
+        where = self.where.text().strip()
+        return Path(where).expanduser() / name if name and where else None
+
+    def _problem(self) -> str:
+        rolls = self.chosen_rolls()
+        target = self.target()
+        if not self.name.text().strip():
+            return "Name the job."
+        if not rolls:
+            return "Tick at least one roll."
+        if target is None:
+            return "Choose where to save the job."
+        for r in rolls:  # the job's own file never goes inside a roll (photo folders stay as they are)
+            if target.resolve() == r.resolve() or r.resolve() in target.resolve().parents:
+                return f"Save the job outside the roll folders (not inside {r.name})."
+        if target.exists() and any(target.iterdir()):
+            return f"{target} already exists and isn't empty — pick another name."
+        return ""
+
+    def _update(self) -> None:
+        rolls = self.chosen_rolls()
+        try:
+            counts = [self._count(r) for r in rolls]
+        except OSError as exc:
+            counts = []
+            self.count.setText(f"Can't read a roll: {exc}")
+        total = sum(c[0] for c in counts)
+        problem = self._problem()
+        if counts:
+            per = ",  ".join(f"{r.name.split('_')[0]}: {c[0]}" for r, c in zip(rolls, counts))
+            self.count.setText(f"{total} frame(s) from {len(rolls)} roll(s)   ({per})" + (f"\n{problem}" if problem else ""))
+        else:
+            self.count.setText(problem)
+        self.ok.setEnabled(not problem)
+
+    def _create(self) -> None:
+        problem = self._problem()
+        target = self.target()
+        if problem or target is None:
+            QMessageBox.warning(self, "New Job", problem or "Choose where to save the job.")
+            return
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(target / JOB_FILE, {
+                "version": 1, "kind": "proofmark-job", "title": self.name.text().strip(),
+                "rule": str(self.rule.currentData()), "rolls": [str(r) for r in self.chosen_rolls()],
+                "pinned": [], "order": [], "hidden": []})
+        except OSError as exc:
+            QMessageBox.warning(self, "New Job", f"Couldn't create the job:\n{exc}")
+            return
+        self.win.cfg.data["jobs_folder"] = self.where.text().strip()
+        self.win.cfg.save()
+        self.folder = target
+        self.accept()
+
+
+class JobPage(RollPage):
+    """A job tab: the chosen frames of several rolls on one sheet, each keeping its own roll's film and gear."""
+
+    def __init__(self, cfg: ConfigStore, folder: Path, get_source: Callable[[Path], Roll],
+                 columns: int, view: str, tool: str, loupe: bool,
+                 marks: Optional[dict[str, list[dict[str, Any]]]] = None,
+                 extras: Optional[dict[str, dict[str, Any]]] = None, parent: Optional[QWidget] = None) -> None:
+        QWidget.__init__(self, parent)
+        self.cfg = cfg
+        fresh: set[str] = set()
+
+        def source(f: Path) -> Roll:
+            r = get_source(f)
+            if getattr(r, "_job_fresh", False):
+                fresh.add(str(f.resolve()))
+            return r
+        self.roll: JobRoll = JobRoll(folder, source)
+        if marks or extras:  # unsynced work from the last session, only for rolls no open tab already holds
+            self.roll.apply_marks(marks or {}, extras, only=fresh)
+        self.canvas = ContactSheetCanvas(self.roll)
+        self.canvas._film_lookup = cfg.film_meta  # type: ignore[method-assign,assignment]
+        self.canvas.full_columns = columns
+        self.canvas.view = view if view in PAPER_INCHES else "full"
+        self.canvas.print_header = bool(cfg.setting("print_header"))
+        self.canvas.tool = tool
+        self.canvas.loupe_enabled = loupe
+
+        head = QHBoxLayout()
+        head.setContentsMargins(10, 6, 10, 6)
+        self.title_label = QLabel()
+        self.title_label.setObjectName("amber")
+        head.addWidget(self.title_label)
+        head.addSpacing(14)
+        self.rolls_label = QLabel()
+        self.rolls_label.setStyleSheet("color:#aaa;")
+        head.addWidget(self.rolls_label)
+        head.addStretch(1)
+        refresh = QPushButton("↻ Refresh")
+        refresh.setToolTip("Add frames you have starred on the rolls since the job opened.\n"
+                           "Frames already on the job sheet stay, so nothing vanishes while you cull.")
+        refresh.clicked.connect(self.refresh_frames)
+        head.addWidget(refresh)
+        self.notes_button = QPushButton("✎ Job Info")
+        self.notes_button.setToolTip("Job name, client, shoot date, notes and which frames to show")
+        self.notes_button.clicked.connect(self.edit_note)
+        head.addWidget(self.notes_button)
+        head.addSpacing(10)
+        self.info = QLabel("")
+        head.addWidget(self.info)
+        bar = QWidget()
+        bar.setStyleSheet("background:#141414;")
+        bar.setLayout(head)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(bar)
+        lay.addWidget(self.canvas, 1)
+        self._show_title()
+
+        self._sync_dirty: set[int] = set()
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(1200)
+        self._sync_timer.timeout.connect(self.flush_sync)
+        self.canvas.marksChanged.connect(self._on_marks_changed)
+        self.canvas.orderChanged.connect(self.dirty.emit)
+        self.extra_loaders: list[ImageLoaderThread] = []
+        self.loader = ImageLoaderThread([f.path for f in self.roll.frames], self)
+        self.loader.frameReady.connect(self.canvas.on_frame_ready)
+        self.loader.frameFailed.connect(self._on_frame_failed)
+        self.loader.progress.connect(self._on_progress)
+        self.loader.start()
+        self._update_info(0, len(self.roll.frames))
+        self.roll.save_info()  # remembers the first order the job sheet showed
+
+    def _show_title(self) -> None:
+        j = self.roll
+        self.title_label.setText(f"JOB  {j.display_title}" + (f"  ·  {j.client}" if j.client else ""))
+        tags = ", ".join(roll_tag(r.folder) + (f" {r.film}" if r.film else "") for r in j.sources.values())
+        self.rolls_label.setText(f"{len(j.sources)} roll(s): {tags}")
+        self.rolls_label.setToolTip("\n".join(str(r.folder) for r in j.sources.values()))
+
+    def _update_info(self, done: int, total: int) -> None:
+        super()._update_info(done, total)
+        if self.roll.missing:
+            self.info.setText(self.info.text() + f"  ·  {len(self.roll.missing)} roll(s) not found")
+            self.info.setToolTip("Not found (drive unplugged or folder moved?):\n" + "\n".join(self.roll.missing))
+
+    def _load(self, new: list[int]) -> None:
+        if not new:
+            return
+        loader = ImageLoaderThread([self.roll.frames[i].path for i in new], self, first=new[0])
+        loader.frameReady.connect(self.canvas.on_frame_ready)
+        loader.frameFailed.connect(self._on_frame_failed)
+        loader.progress.connect(self._on_progress)
+        self.extra_loaders.append(loader)
+        loader.start()
+        self.canvas._update_scrollbar()
+        self.canvas.viewport().update()
+
+    def refresh_frames(self) -> int:
+        new = self.roll.gather()
+        self.roll.save_info()
+        self._load(new)
+        self._show_title()
+        self._update_info(len(self.roll.frames), len(self.roll.frames))
+        self.canvas.status.emit(f"{len(new)} new frame(s) added to the job" if new else "No new frames on the rolls")
+        self.dirty.emit()
+        return len(new)
+
+    def refresh_equipment(self) -> None:
+        for src in self.roll.sources.values():  # follow renames made in the manager
+            for kind, old, new in self.cfg.renames:
+                if getattr(src, kind, None) == old:
+                    setattr(src, kind, new)
+        self._show_title()
+        self.canvas.viewport().update()
+
+    def to_session(self) -> dict[str, Any]:
+        return {"job": str(self.roll.folder), "marks": self.roll.marks_table(), "extras": self.roll.extras_table()}
+
+    def _mark_info_button(self) -> None:
+        pass
+
+    def edit_note(self) -> None:
+        old_rule = self.roll.rule
+        dlg = JobInfoDialog(self.roll, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.roll.save_info()
+        self._show_title()
+        win = self.window()
+        if hasattr(win, "_show_roll_state"):
+            win._show_roll_state()
+        if hasattr(win, "tabs"):
+            win.tabs.setTabText(win.tabs.indexOf(self), "Job: " + self.roll.display_title)
+        if self.roll.rule != old_rule:
+            self.refresh_frames()
+        self.canvas.viewport().update()
+        self.dirty.emit()
+
+    edit_info = edit_note
+
+    def add_photos(self, paths: list[Path]) -> int:
+        new = self.roll.add_files(paths)
+        self.roll.save_info()
+        self._load(new)
+        self._show_title()
+        self.dirty.emit()
+        return len(new)
+
+
 KEYS_TEXT = (
     "TOOLS\n"
     "P or *  Star           X  Boxed reject      + / -  Exposure push / pull\n"
@@ -5699,6 +6358,10 @@ KEYS_TEXT = (
     "C  2-up compare (hover for [B]); C or Esc exits\n\n"
     "UNDO\nCtrl+Z / ↶ Undo     Ctrl+Shift+Z / ↷ Redo\n"
     "Delete  Remove the selected mark, or the newest mark on the photo under the cursor\n\n"
+    "JOBS  (one shoot over several rolls)\n"
+    "Ctrl+J  New Job: tick the rolls; their starred frames share one sheet (photos stay where they are)\n"
+    "Film strip shows roll·frame (063·14A) and each roll's own film; Compare (C) works across rolls\n"
+    "Frame ▸ Group Similar Shots  look-alikes side by side     Ctrl+Shift+R  Refresh Job (newly starred frames)\n\n"
     "FILE\nCtrl+O Import   Ctrl+P Print   Ctrl+Shift+E PDF   Ctrl+Alt+E Image   Ctrl+Shift+S Export selects\n"
     "Ctrl+S Sync Data   Import: pick several roll folders with Ctrl / Shift, or drop folders on the window\n"
     "Ctrl+, Settings   F11 Full screen")
@@ -5775,6 +6438,8 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
         m_file = mb.addMenu("&File")
         self._act(m_file, "Import Rolls…", self.import_roll, "Ctrl+O")
+        self._act(m_file, "New Job…  (several rolls on one sheet)", self.new_job, "Ctrl+J")
+        self._act(m_file, "Open Job…", self.open_job_dialog)
         self.recent_menu = m_file.addMenu("Open Recent")
         self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
         self._act(m_file, "Close Roll", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W")
@@ -5818,6 +6483,8 @@ class MainWindow(QMainWindow):
         m_frame.addAction("(or Ctrl+drag a frame to a new place)").setEnabled(False)
         m_frame.addAction("Reverse Frame Order").triggered.connect(lambda _c=False: self._canvas_call("reverse_order"))
         m_frame.addAction("Sort Frames by File Name").triggered.connect(lambda _c=False: self._canvas_call("sort_by_name"))
+        m_frame.addAction("Group Similar Shots Together").triggered.connect(lambda _c=False: self._canvas_call("group_similar"))
+        self._act(m_frame, "Refresh Job (add newly starred frames)", self.refresh_job, "Ctrl+Shift+R")
         self._act(m_frame, "Hide / Show Frame on the Sheet", lambda: self._canvas_call("toggle_hidden"), "Ctrl+Shift+H")
         self._act(m_frame, "Add Photos to This Roll…", self.add_photos, "Ctrl+Shift+O")
         m_frame.addSeparator()
@@ -6296,7 +6963,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(page.roll.display_title if page is not None else "")
         self.positive_action.blockSignals(True)
         self.positive_action.setChecked(bool(page and page.roll.positive))
-        self.positive_action.setEnabled(page is not None)
+        self.positive_action.setEnabled(page is not None and not isinstance(page, JobPage))
         self.positive_action.blockSignals(False)
 
     def _tab_changed(self, _i: int) -> None:
@@ -6353,14 +7020,101 @@ class MainWindow(QMainWindow):
         if len(folders) > 1:
             self.statusBar().showMessage(f"Imported {len(folders)} rolls", 5000)
 
+    def _open_roll(self, folder: Path) -> Optional[Roll]:
+        """The Roll already in memory for this folder: its own tab's, or one an open job reads from."""
+        key = str(folder.resolve())
+        for page in self.pages():
+            if isinstance(page, JobPage):
+                if key in page.roll.sources:
+                    return page.roll.sources[key]
+            elif str(page.roll.folder.resolve()) == key:
+                return page.roll
+        return None
+
+    def _job_source(self, folder: Path) -> Roll:
+        """A roll for a job: the open one (same frames, same stars), else read fresh from its sidecars."""
+        roll = self._open_roll(folder)
+        if roll is None:
+            roll = prepare_roll(self.cfg, folder)
+            roll.load_sidecar_marks()
+            roll._job_fresh = True  # type: ignore[attr-defined]
+        return roll
+
+    def _tab_for(self, folder: Path) -> Optional[RollPage]:
+        key = str(folder.resolve())
+        for page in self.pages():
+            if str(page.roll.folder.resolve()) == key:
+                return page
+        return None
+
+    def new_job(self) -> None:
+        dlg = NewJobDialog(self)
+        if dlg.exec() == QDialog.Accepted and dlg.folder is not None:
+            self.open_job(dlg.folder)
+
+    def open_job_dialog(self) -> None:
+        start = self.cfg.data.get("jobs_folder") or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "Open Job — pick the job's folder", start)
+        if not folder:
+            return
+        if not is_job_folder(Path(folder)):
+            QMessageBox.information(self, "Open Job", "That folder isn't a ProofMark job.\n"
+                                    "Use File ▸ New Job… to make one from your rolls.")
+            return
+        self.open_job(Path(folder))
+
+    def open_job(self, folder: Path, marks: Optional[dict[str, list[dict[str, Any]]]] = None,
+                 extras: Optional[dict[str, dict[str, Any]]] = None) -> Optional["JobPage"]:
+        existing = self._tab_for(folder)
+        if existing is not None:
+            self.tabs.setCurrentWidget(existing)
+            return existing if isinstance(existing, JobPage) else None
+        try:
+            page = JobPage(self.cfg, folder, self._job_source, int(self.cfg.setting("default_columns")),
+                           self.view, self.tool, self._hover_loupe_on(), marks, extras)
+        except OSError as exc:
+            QMessageBox.warning(self, "Cannot open job", f"{folder}\n\n{exc}")
+            return None
+        self._wire_page(page)
+        page.canvas.brush_size = self.brush_size
+        page.canvas.brush_color = self.brush_color
+        page.canvas.brush_style = self.brush_style
+        page.canvas.set_filter(self.filter_combo.currentData())
+        recent = [str(folder)] + [f for f in self.cfg.data.get("recent_folders", []) if f != str(folder)]
+        self.cfg.data["recent_folders"] = recent[:10]
+        self.cfg.save()
+        idx = self.tabs.addTab(page, "Job: " + page.roll.display_title)
+        self.tabs.setCurrentIndex(idx)
+        self._refresh_central()
+        self.mark_dirty()
+        n = len(page.roll.frames)
+        msg = f"Opened job {page.roll.display_title} — {n} frames from {len(page.roll.sources)} rolls"
+        if page.roll.missing:
+            msg += f"  ·  {len(page.roll.missing)} roll(s) not found (drive unplugged?)"
+        self.statusBar().showMessage(msg, 8000)
+        return page
+
+    def refresh_job(self) -> None:
+        page = self.current_page()
+        if isinstance(page, JobPage):
+            page.refresh_frames()
+        else:
+            self.statusBar().showMessage("Refresh Job works on a job tab (File ▸ New Job…).", 4000)
+
     def open_roll(self, folder: Path, film: str = "", camera: str = "", lens: str = "",
                   marks: Optional[dict[str, list[dict[str, Any]]]] = None,
                   extras: Optional[dict[str, dict[str, Any]]] = None) -> Optional[RollPage]:
+        if is_job_folder(folder):
+            return self.open_job(folder, marks, extras)
+        existing = self._tab_for(folder)
+        if existing is not None:  # one tab per roll, so two copies of a frame can never disagree
+            self.tabs.setCurrentWidget(existing)
+            return existing
         prof = self.cfg.profile
         try:
             page = RollPage(self.cfg, folder, camera or prof.get("camera", ""), film,
                             lens or prof.get("lens", ""), marks, int(self.cfg.setting("default_columns")), self.view,
-                            self.tool, self._hover_loupe_on(), extras=extras)
+                            self.tool, self._hover_loupe_on(), extras=extras, shared=self._open_roll(folder))
         except OSError as exc:
             QMessageBox.warning(self, "Cannot open roll", f"{folder}\n\n{exc}")
             return None
@@ -6543,6 +7297,10 @@ class MainWindow(QMainWindow):
                 self.mark_tool = state["tool"]  # remembered for the Mark button; ProofMark opens in Loupe mode
             self.set_tool(T_INSPECT)
             for r in rolls:
+                if r.get("job"):
+                    if is_job_folder(Path(r["job"])):
+                        self.open_job(Path(r["job"]), r.get("marks"), r.get("extras"))
+                    continue
                 folder = Path(r.get("folder", ""))
                 if folder.is_dir():
                     self.open_roll(folder, r.get("film", ""), r.get("camera", ""), r.get("lens", ""),
@@ -6673,7 +7431,8 @@ class MainWindow(QMainWindow):
         return SheetJob(page.roll, None if page.canvas.view in PAPER_INCHES else page.canvas.columns,
                         c.film_meta(page.roll.film), pixmap_for or page.canvas.preview_pixmap,
                         bool(c.setting("print_ink_saver")), bool(c.setting("print_header")),
-                        list(page.canvas.order), bool(c.setting("print_marks")), bool(c.setting("sideways_verticals")))
+                        list(page.canvas.order), bool(c.setting("print_marks")), bool(c.setting("sideways_verticals")),
+                        lambda i: c.film_meta(page.roll.frame_film(i)))
 
     def _print_roll(self, page: RollPage, printer: Any) -> None:
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -6800,7 +7559,7 @@ class MainWindow(QMainWindow):
             if fr.path not in cache:
                 try:
                     img = open_any_image(fr.path)
-                    if page.roll.positive:
+                    if page.roll.frame_positive(fr):
                         img = as_positive(img, fr.pos_lut)
                     if fr.rotation:
                         img = img.rotate(-90 * fr.rotation, expand=True)

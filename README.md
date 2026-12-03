@@ -16,6 +16,19 @@ Darkroom contact-sheet proofing with wax grease-pencil marks (Fedora, PySide6).
 - After upgrading to a new Fedora version, reinstall rawpy: `pip install --user rawpy`.
 - To see errors as they happen, run it from a terminal: `python3 proofmark.py`
 
+## Jobs: one shoot over several rolls
+File ▸ New Job… (Ctrl+J) puts the starred frames of several rolls on one sheet, so you can compare
+a frame on Portra 400 with one on Portra 800 without switching tabs.
+
+- Nothing is copied or moved. The job saves one file, `.proofmark-job.json`, in its own folder,
+  which must be outside the roll folders.
+- Each frame keeps its roll's film, gear and number. The film strip reads `063·14A`.
+- Stars, marks and labels given on the job are the same as on the roll: a roll open in its own tab
+  shares the very same frames, and the sidecars are written with that roll's film and gear.
+- Refresh Job adds frames starred since. Frames already on the job stay until it is reopened.
+- Frame ▸ Group Similar Shots puts look-alike frames side by side (Ctrl+Z undoes it).
+- Export Selects from a job puts the client's picks from every roll in one folder.
+
 ## Your files are never modified
 ProofMark is non-destructive, like RapidRAW. For `photo.jpg` it writes only sidecars next to it:
 
