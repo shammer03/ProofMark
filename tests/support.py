@@ -22,6 +22,7 @@ atexit.register(shutil.rmtree, SANDBOX, True)
 os.environ["HOME"] = str(SANDBOX / "home")
 os.environ["XDG_CONFIG_HOME"] = str(SANDBOX / "home" / ".config")
 os.environ["XDG_CACHE_HOME"] = str(SANDBOX / "home" / ".cache")
+os.environ["XDG_DATA_HOME"] = str(SANDBOX / "home" / ".local" / "share")  # RapidRAW's albums and settings too
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 (SANDBOX / "home").mkdir()
 

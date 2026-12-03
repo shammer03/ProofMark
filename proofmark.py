@@ -3802,6 +3802,71 @@ def find_edit(image: Path, exports: dict[str, Path], settings: Optional[dict[str
     return "", None
 
 
+# ── a RapidRAW album per job ────────────────────────────────────────────────
+# RapidRAW keeps every album in one file, albums/albums.json: a list of {"type": "album", "id", "name",
+# "icon", "images": [paths]} and {"type": "group", "id", "name", "icon", "children": [...]}
+# (RapidRAW src-tauri/src/library/albums.rs). An album only points at the photos: edits and stars made
+# there go to each photo's own sidecar. ProofMark touches nothing but its own "ProofMark" group.
+RR_ALBUMS = _XDG_DATA / "io.github.CyberTimon.RapidRAW" / "albums" / "albums.json"
+RR_GROUP_ID = "proofmark-jobs"
+
+
+def rr_album_id(job_folder: Path) -> str:
+    return "proofmark-" + hashlib.sha1(str(job_folder.resolve()).encode("utf-8")).hexdigest()[:12]
+
+
+def rapidraw_running() -> bool:
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip().lower() == "rapidraw":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def sync_rapidraw_album(job_folder: Path, name: str, images: list[Path]) -> str:
+    """
+    Put this job's album (the photos on its sheet) in RapidRAW's ProofMark group. Returns "" when done,
+    else why it was left alone. Your own albums and groups are never changed.
+    """
+    path = RR_ALBUMS
+    tree: Any = []
+    if path.exists():
+        try:
+            tree = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "RapidRAW's album list couldn't be read, so it was left alone"
+        if not isinstance(tree, list):
+            return "RapidRAW's album list isn't in the expected form, so it was left alone"
+        backup = path.with_name("albums.json.bak-before-proofmark")
+        if not backup.exists():
+            try:
+                shutil.copy2(path, backup)
+            except OSError:
+                return "couldn't back up RapidRAW's album list, so it was left alone"
+    group = next((x for x in tree if isinstance(x, dict) and x.get("type") == "group" and x.get("id") == RR_GROUP_ID), None)
+    if group is None:
+        group = {"type": "group", "id": RR_GROUP_ID, "name": "ProofMark", "icon": None, "children": []}
+        tree.append(group)
+    children = group.setdefault("children", [])
+    album_id = rr_album_id(job_folder)
+    album = next((x for x in children if isinstance(x, dict) and x.get("id") == album_id), None)
+    if album is None:
+        album = {"type": "album", "id": album_id, "name": name, "icon": None, "images": []}
+        children.append(album)
+    album["name"] = name
+    album["images"] = [str(p) for p in images]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(tree, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        return f"couldn't write RapidRAW's album list ({exc})"
+    return ""
+
+
 class EditPreviewThread(QThread):
     """Finds and decodes edited previews off the UI thread; only frames whose edit changed are sent."""
 
@@ -6886,6 +6951,12 @@ class JobPage(RollPage):
                            "Frames already on the job sheet stay, so nothing vanishes while you cull.")
         refresh.clicked.connect(self.refresh_frames)
         head.addWidget(refresh)
+        self.album_button = QPushButton("⇢ Send to RapidRAW")
+        self.album_button.setToolTip("Update this job's album in RapidRAW (group \"ProofMark\") with the photos on the\n"
+                                     "sheet now, so you can edit them one after another. Nothing is copied.\n"
+                                     "Also happens on Next Round, a round star, and Ctrl+R.")
+        self.album_button.clicked.connect(lambda _c=False: self.send_to_rapidraw())
+        head.addWidget(self.album_button)
         self.notes_button = QPushButton("✎ Job Info")
         self.notes_button.setToolTip("Job name, client, shoot date, notes and which frames to show")
         self.notes_button.clicked.connect(self.edit_note)
@@ -6924,9 +6995,9 @@ class JobPage(RollPage):
     def _show_title(self) -> None:
         j = self.roll
         self.title_label.setText(f"JOB  {j.display_title}" + (f"  ·  {j.client}" if j.client else ""))
-        tags = ", ".join(roll_tag(r.folder) + (f" {r.film}" if r.film else "") for r in j.sources.values())
-        self.rolls_label.setText(f"{len(j.sources)} roll(s): {tags}")
-        self.rolls_label.setToolTip("\n".join(str(r.folder) for r in j.sources.values()))
+        tags = " · ".join(roll_tag(r.folder) for r in j.sources.values())
+        self.rolls_label.setText(f"{len(j.sources)} roll(s): {tags}")  # short: films and folders are in the tip
+        self.rolls_label.setToolTip("\n".join(f"{roll_tag(r.folder)}  {r.film}  ·  {r.folder}" for r in j.sources.values()))
 
     def _update_info(self, done: int, total: int) -> None:
         super()._update_info(done, total)
@@ -6956,6 +7027,19 @@ class JobPage(RollPage):
         self.canvas.status.emit(f"{len(new)} new frame(s) added to the job" if new else "No new frames on the rolls")
         self.dirty.emit()
         return len(new)
+
+    def send_to_rapidraw(self) -> int:
+        """The job's RapidRAW album gets the photos on the sheet now (the round, or the Show filter)."""
+        self.canvas._refresh_order()
+        images = [self.roll.frames[i].path for i in self.canvas.order]
+        problem = sync_rapidraw_album(self.roll.folder, self.roll.display_title, images)
+        if problem:
+            self.canvas.status.emit(f"RapidRAW album not updated: {problem}")
+            return -1
+        where = f"RapidRAW album ProofMark ▸ {self.roll.display_title}: {len(images)} photo(s)"
+        self.canvas.status.emit(where + ("  — reopen RapidRAW (or click another album and back) to see the change"
+                                         if rapidraw_running() else ""))
+        return len(images)
 
     def refresh_equipment(self) -> None:
         for src in self.roll.sources.values():  # follow renames made in the manager
@@ -7532,6 +7616,8 @@ class MainWindow(QMainWindow):
         if idx < 0:
             return
         page.flush_sync()  # RapidRAW should see the newest stars and labels
+        if isinstance(page, JobPage):
+            page.send_to_rapidraw()  # so the rest of the round is in its album, ready for the next edit
         exe = shutil.which("RapidRAW") or shutil.which("rapidraw")
         if exe is None:
             QMessageBox.information(self, "Edit in RapidRAW", "RapidRAW isn't installed (no RapidRAW command found).")
@@ -7567,6 +7653,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Rounds off: every frame is on the sheet. Click a star to go back to a round.", 6000)
         else:
             c.start_round(level)
+        if isinstance(page, JobPage):
+            page.send_to_rapidraw()
         page.canvas.setFocus()
         self.mark_dirty()
 
@@ -7588,6 +7676,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Round 5 is the final round: these are the client's photos", 6000)
             return
         c.start_round(c.round + 1)  # your call: it moves on whenever you click, never by itself
+        if isinstance(page, JobPage):
+            page.send_to_rapidraw()
         c.setFocus()
         self._update_round_ui()
 
