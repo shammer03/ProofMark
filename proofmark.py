@@ -5592,6 +5592,39 @@ class ContactSheetCanvas(QAbstractScrollArea):
         self.status.emit(f"Frame {self.roll.label(self.selected)}  {fr.name}" + (f"   {fr.rating} ★" if fr.rating > 0 else ""))
         self.viewport().update()
 
+    def go_to_frame(self, idx: int) -> None:
+        """Select a frame and bring it into view (in the enlarged view too), as the arrow keys do."""
+        if idx not in self._pos:
+            return
+        self.selected = idx
+        self._kbd_nav = True
+        self.sel = None
+        if self.loupe_locked:
+            self.locked_index = idx
+            self.focus = QPointF(0.5, 0.5)
+        cell = self._cell_rect(idx)
+        sb = self.verticalScrollBar()
+        top, bottom = self.grid_top, self.viewport().height()
+        if cell.top() < top:
+            sb.setValue(int(sb.value() - (top - cell.top())))
+        elif cell.bottom() > bottom:
+            sb.setValue(int(sb.value() + (cell.bottom() - bottom)))
+        self.viewport().update()
+
+    def next_unreviewed(self) -> int:
+        """Go to the next photo of the round you haven't looked at yet (after the current one, wrapping)."""
+        self._refresh_order()
+        if not self.order:
+            return -1
+        start = self._pos.get(self.selected, self._pos.get(self.hover_index, -1))
+        n = len(self.order)
+        for step in range(1, n + 1):
+            i = self.order[(start + step) % n]
+            if i not in self.reviewed:
+                self.go_to_frame(i)
+                return i
+        return -1
+
     def _marks_with_drag(self, idx: int) -> list[Mark]:
         marks = list(self.frames[idx].marks)
         if self._drag and self._drag["idx"] == idx:
@@ -7275,13 +7308,16 @@ class MainWindow(QMainWindow):
             rgroup.addAction(act)
             bb.addAction(act)
             self.round_actions[n] = act
-        self.next_round_action = QAction("Next Round", self)
+        self.next_round_action = QAction("Next Round ▶", self)
         _ic = tool_icon("tool:next-round")
         if _ic is not None:
             self.next_round_action.setIcon(_ic)
         self.next_round_action.setEnabled(False)
         self.next_round_action.triggered.connect(lambda _c=False: self.next_round())
         bb.addAction(self.next_round_action)
+        self.next_round_button = bb.widgetForAction(self.next_round_action)
+        if isinstance(self.next_round_button, QToolButton):
+            self.next_round_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.round_label = QLabel("")
         self.round_label.setStyleSheet("color:#ccc; padding: 0 8px;")
         bb.addWidget(self.round_label)
@@ -7476,7 +7512,17 @@ class MainWindow(QMainWindow):
             c.setFocus()
             self._update_round_ui()
             return
-        if not c.round_complete or c.round >= 5:
+        if c.round >= 5:
+            self.statusBar().showMessage("Round 5 is the final round: these are the client's photos", 6000)
+            return
+        if not c.round_complete:
+            left = c.round_stats()["to_review"]
+            i = c.next_unreviewed()
+            if i >= 0:
+                self.statusBar().showMessage(
+                    f"{left} photo(s) not looked at yet (amber dot). Here's the next: {c.roll.label(i)}  "
+                    f"{c.frames[i].name}. Rest on a photo for half a second and it counts.", 8000)
+            c.setFocus()
             self._update_round_ui()
             return
         c.start_round(c.round + 1)
@@ -7508,16 +7554,22 @@ class MainWindow(QMainWindow):
             pct = f" ({100 * st['kept'] // st['photos']}%)" if st["photos"] else ""
             text = f"{st['photos']} photos · {st['kept']} {'starred' if level == 0 else 'kept'}{pct}"
             ready = c.round_complete and level < 5
-            text += (f" · {st['to_review']} to review" if st["to_review"] else
-                     " · all reviewed — click Next Round ▶★" if ready else " · all reviewed")
+            text += (f" · {st['to_review']} not looked at yet" if st["to_review"] else
+                     " · all looked at — click Next Round ▶" if ready else " · all looked at")
             self.round_label.setText(f"{c.round_name()}: " + text)
             if ready:
                 self.round_label.setStyleSheet(f"color:#000; background:{C_AMBER.name()}; padding: 0 8px; font-weight:bold;")
-            self.next_round_action.setEnabled(ready)
+            self.next_round_action.setEnabled(level < 5)
             self.next_round_action.setToolTip(
                 f"Next Round: review the {level + 1} ★ photos" if ready else
                 "Round 5 is the final round" if level >= 5 else
-                f"Available once every photo in this round has been looked at ({st['to_review']} to go)")
+                f"{st['to_review']} photo(s) still to look at — click to go to the next one.\n"
+                "Next Round moves on once every photo has been looked at.")
+        btn = getattr(self, "next_round_button", None)
+        if btn is not None:
+            ready_now = bool(c is not None and c.rounds_on and c.round_complete and c.round < 5)
+            btn.setStyleSheet(f"QToolButton {{ background:{C_AMBER.name()}; color:#000; font-weight:bold; }}"
+                              if ready_now else "")
         if hasattr(self, "group_action"):
             self.group_action.setChecked(bool(c is not None and c.grouped))
 

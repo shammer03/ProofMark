@@ -60,13 +60,14 @@ class RoundTest(unittest.TestCase):
         self.c.hover_index = 0
         self.c.keep_frame()
         self.win._update_round_ui()
-        self.assertFalse(self.win.next_round_action.isEnabled())
-        self.assertIn("1 to review", self.win.round_label.text())
-        self.win.next_round()  # not ready: nothing happens
+        self.assertIn("1 not looked at yet", self.win.round_label.text())
+        self.win.next_round_action.trigger()  # not ready: takes you to the photo you haven't seen
         self.assertEqual(self.c.round, 1)
+        self.assertEqual(self.c.selected, 5)
         self.look_at(5)
         self.win._update_round_ui()
-        self.assertTrue(self.win.next_round_action.isEnabled())
+        self.assertIn("click Next Round", self.win.round_label.text())
+        self.assertIn("background", self.win.next_round_button.styleSheet())
         self.assertEqual(self.c.round, 1, "the next round must never start by itself")
         self.win.next_round_action.trigger()
         self.assertEqual(self.c.round, 2)
