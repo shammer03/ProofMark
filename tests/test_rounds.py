@@ -79,6 +79,18 @@ class RoundTest(unittest.TestCase):
         self.win.next_round_action.trigger()
         self.assertEqual(self.c.round, 2)
 
+    def test_frame_count_follows_the_round(self) -> None:
+        self.win.set_round(1)
+        self.assertIn("6 of 8 frames", self.d.page.info.text())
+        self.c.hover_index = 0
+        self.c.keep_frame()
+        self.c.hover_index = 1
+        self.c.keep_frame()
+        self.win.next_round_action.trigger()
+        self.assertEqual(self.c.round, 2)
+        self.assertIn("2 of 8 frames", self.d.page.info.text())
+        self.assertIn("Round 2: 2 photos", self.win.round_label.text())
+
     def test_a_quick_pass_over_a_frame_is_not_a_review(self) -> None:
         self.win.set_round(1)
         self.c.hover_index = 3

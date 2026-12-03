@@ -6449,7 +6449,12 @@ class RollPage(QWidget):
             self.canvas.viewport().update()
 
     def _update_info(self, done: int, total: int) -> None:
-        text = f"{total} frames" if done >= total else f"Developing… {done}/{total}"
+        if done >= total:  # what is on the sheet now (the round or Show filter), out of the whole roll / job
+            self.canvas._refresh_order()
+            shown, total = len(self.canvas.order), len(self.roll.frames)
+            text = f"{total} frames" if shown == total else f"{shown} of {total} frames"
+        else:
+            text = f"Developing… {done}/{total}"
         failed = [f.error for f in self.roll.frames if f.error]
         if failed:
             text += f"  ·  {len(failed)} couldn't be opened"
@@ -6604,6 +6609,10 @@ class RollPage(QWidget):
         self.canvas.viewport().update()
         self.dirty.emit()
         return len(new)
+
+    def refresh_count(self) -> None:
+        if not self.loader.isRunning():
+            self._update_info(len(self.roll.frames), len(self.roll.frames))
 
     def loading(self) -> bool:
         edits = getattr(self, "edit_loader", None)
@@ -7619,6 +7628,8 @@ class MainWindow(QMainWindow):
 
     def _wire_page(self, page: RollPage) -> None:
         page.canvas.roundChanged.connect(self._update_round_ui)
+        page.canvas.roundChanged.connect(page.refresh_count)
+        page.canvas.orderChanged.connect(page.refresh_count)
         page.canvas.marksChanged.connect(lambda _i: self._update_round_ui())
         page.canvas.orderChanged.connect(self._update_round_ui)
         page.canvas.toolChanged.connect(self._canvas_tool_changed)
@@ -7699,6 +7710,7 @@ class MainWindow(QMainWindow):
     def set_filter(self, key: str) -> None:
         for page in self.pages():
             page.canvas.set_filter(key)
+            page.refresh_count()
         self.mark_dirty()
 
     def _set_ink_saver(self, on: bool) -> None:
