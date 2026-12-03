@@ -7407,13 +7407,25 @@ class MainWindow(QMainWindow):
         self.mark_dirty()
 
     def next_round(self) -> None:
-        """Only when you click it, and only once every photo of the round has been looked at."""
+        """
+        Only when you click it. With no round running it starts the first one (the lowest star level on
+        the sheet); in a round it moves on only once every photo of the round has been looked at.
+        """
         page = self.current_page()
-        if page is None or not page.canvas.round_complete or page.canvas.round >= 5:
+        if page is None:
+            return
+        c = page.canvas
+        if not c.round:
+            rated = [fr.rating for fr in c.frames if fr.rating >= 1]
+            c.start_round(min(rated) if rated else 1)
+            c.setFocus()
             self._update_round_ui()
             return
-        page.canvas.start_round(page.canvas.round + 1)
-        page.canvas.setFocus()
+        if not c.round_complete or c.round >= 5:
+            self._update_round_ui()
+            return
+        c.start_round(c.round + 1)
+        c.setFocus()
 
     def _update_round_ui(self) -> None:
         if not hasattr(self, "round_actions"):
@@ -7426,17 +7438,28 @@ class MainWindow(QMainWindow):
         self.filter_combo.setEnabled(not level)
         self.filter_combo.setToolTip("Show only some frames (printing follows this too)" if not level else
                                      f"Round {level} decides what's on the sheet. Click the lit {level}★ to stop the round.")
-        if c is None or not level:
+        self.round_label.setStyleSheet("color:#ccc; padding: 0 8px;")
+        if c is None:
             self.round_label.setText("")
             self.next_round_action.setEnabled(False)
-            self.next_round_action.setToolTip("Start a round with one of the stars")
+            self.next_round_action.setToolTip("Open a roll or job first")
+        elif not level:
+            rated = [fr.rating for fr in c.frames if fr.rating >= 1]
+            first = min(rated) if rated else 1
+            self.round_label.setText(f"No round running — click {first}★ (or ▶★) to start")
+            self.next_round_action.setEnabled(True)
+            self.next_round_action.setToolTip(f"Start Round {first}: review the {first} ★ photos.\n"
+                                              "ProofMark counts a photo as reviewed once you rest on it for half a second.")
         else:
             st = c.round_stats()
             pct = f" ({100 * st['kept'] // st['photos']}%)" if st["photos"] else ""
             text = f"{st['photos']} photos · {st['kept']} kept{pct}"
-            text += f" · {st['to_review']} to review" if st["to_review"] else " · all reviewed"
-            self.round_label.setText(text)
             ready = c.round_complete and level < 5
+            text += (f" · {st['to_review']} to review" if st["to_review"] else
+                     " · all reviewed — click Next Round ▶★" if ready else " · all reviewed")
+            self.round_label.setText(f"Round {level}: " + text)
+            if ready:
+                self.round_label.setStyleSheet(f"color:#000; background:{C_AMBER.name()}; padding: 0 8px; font-weight:bold;")
             self.next_round_action.setEnabled(ready)
             self.next_round_action.setToolTip(
                 f"Next Round: review the {level + 1} ★ photos" if ready else

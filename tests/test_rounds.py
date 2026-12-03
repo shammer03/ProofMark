@@ -165,6 +165,58 @@ class GroupToggleTest(unittest.TestCase):
         self.assertFalse(self.d.win.group_action.isChecked())
 
 
+class StartingRoundsTest(unittest.TestCase):
+    """Nothing is counted until a round runs, so starting one must be obvious."""
+
+    def setUp(self) -> None:
+        self.dir = make_roll(Path(tempfile.mkdtemp()) / "2026-071_Test", count=5, extras=False)
+        self.d = SheetDriver(self.dir)
+        self.c, self.win = self.d.canvas, self.d.win
+        for fr in self.c.frames:
+            fr.user_rating = 1
+
+    def tearDown(self) -> None:
+        self.d.close()
+
+    def test_without_a_round_the_bar_says_how_to_start(self) -> None:
+        self.win._update_round_ui()
+        self.assertIn("No round running", self.win.round_label.text())
+        self.assertTrue(self.win.next_round_action.isEnabled())
+        self.win.next_round_action.trigger()
+        self.assertEqual(self.c.round, 1)
+        self.assertIn("Round 1", self.win.round_label.text())
+
+    def test_starts_at_the_lowest_star_level_on_the_sheet(self) -> None:
+        for fr in self.c.frames:
+            fr.user_rating = 3
+        self.win.next_round()
+        self.assertEqual(self.c.round, 3)
+
+    def test_enlarge_and_arrow_through_a_job_round(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        jobs = self.dir.parent / "Jobs" / "Shoot"
+        jobs.mkdir(parents=True)
+        pm.atomic_write_json(jobs / pm.JOB_FILE, {"title": "Shoot", "rule": "rated", "rolls": [str(self.dir)]})
+        page = self.win.open_job(jobs)
+        self.d.wait_loaded(page)
+        pump(150)
+        c = page.canvas
+        self.win.next_round_action.trigger()  # Start Round 1
+        self.assertEqual(c.round, 1)
+        self.d.canvas, self.d.vp = c, c.viewport()
+        self.d.click(self.d.point(c.order[0]))
+        pump(700)
+        for _ in range(len(c.order)):
+            QTest.keyClick(c, Qt.Key_Right)
+            pump(700)
+        self.assertEqual(c.reviewed, c.round_members)
+        self.assertTrue(self.win.next_round_action.isEnabled())
+        self.assertIn("click Next Round", self.win.round_label.text())
+        saved = json.loads((jobs / pm.JOB_FILE).read_text())["round"]
+        self.assertEqual(saved["level"], 1)
+
+
 class WelcomeTest(unittest.TestCase):
     def test_new_job_button_sits_under_import_and_matches_it(self) -> None:
         win = pm.MainWindow(pm.ConfigStore())
